@@ -27,7 +27,7 @@ try {
                 $entry = $archive.GetEntry("$project-$sha/$path")
                 if (!$entry) { throw "Missing $path at $sha" }
                 $stream = $entry.Open()
-                try { $actual = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($stream)) }
+                try { $actual = (Get-FileHash -InputStream $stream -Algorithm SHA256).Hash }
                 finally { $stream.Dispose() }
                 if ($actual -ne $expected) { throw "Digest mismatch for $path at $sha" }
             }
