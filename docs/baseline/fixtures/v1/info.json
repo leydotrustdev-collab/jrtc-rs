@@ -1,0 +1,48 @@
+{
+  "WebSocket": {
+    "request": {
+      "janus": "info",
+      "transaction": "ws-info"
+    },
+    "deliveries": [
+      {
+        "via": "frame",
+        "payload": {
+          "janus": "server_info",
+          "transaction": "ws-info",
+          "name": "fixture",
+          "version": 1102,
+          "version_string": "1.1.2",
+          "author": "fixture",
+          "data_channels": false,
+          "ice-tcp": false,
+          "transports": {},
+          "plugins": {}
+        }
+      }
+    ]
+  },
+  "REST": {
+    "request": {
+      "method": "GET",
+      "path": "/janus/info"
+    },
+    "deliveries": [
+      {
+        "via": "response",
+        "payload": {
+          "janus": "server_info",
+          "transaction": "server-id01",
+          "name": "fixture",
+          "version": 1102,
+          "version_string": "1.1.2",
+          "author": "fixture",
+          "data_channels": false,
+          "ice-tcp": false,
+          "transports": {},
+          "plugins": {}
+        }
+      }
+    ]
+  }
+}

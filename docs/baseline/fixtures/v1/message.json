@@ -1,0 +1,86 @@
+{
+  "WebSocket": {
+    "request": {
+      "janus": "message",
+      "transaction": "ws-message",
+      "session_id": 101,
+      "handle_id": 202,
+      "body": {},
+      "jsep": {
+        "type": "offer",
+        "sdp": "[omitted]",
+        "trickle": true
+      }
+    },
+    "deliveries": [
+      {
+        "via": "frame",
+        "payload": {
+          "janus": "ack",
+          "transaction": "ws-message",
+          "session_id": 101
+        }
+      },
+      {
+        "via": "frame",
+        "payload": {
+          "janus": "event",
+          "transaction": "ws-message",
+          "session_id": 101,
+          "sender": 202,
+          "plugindata": {
+            "plugin": "example.invalid.fixture",
+            "data": {}
+          },
+          "jsep": {
+            "type": "answer",
+            "sdp": "[omitted]"
+          }
+        }
+      }
+    ]
+  },
+  "REST": {
+    "request": {
+      "method": "POST",
+      "path": "/janus/101/202",
+      "body": {
+        "janus": "message",
+        "transaction": "rest-message",
+        "body": {},
+        "jsep": {
+          "type": "offer",
+          "sdp": "[omitted]",
+          "trickle": true
+        }
+      }
+    },
+    "deliveries": [
+      {
+        "via": "poll",
+        "payload": {
+          "janus": "event",
+          "transaction": "rest-message",
+          "session_id": 101,
+          "sender": 202,
+          "plugindata": {
+            "plugin": "example.invalid.fixture",
+            "data": {}
+          },
+          "jsep": {
+            "type": "answer",
+            "sdp": "[omitted]"
+          }
+        }
+      },
+      {
+        "via": "response",
+        "payload": {
+          "janus": "ack",
+          "transaction": "rest-message",
+          "session_id": 101
+        }
+      }
+    ]
+  }
+}

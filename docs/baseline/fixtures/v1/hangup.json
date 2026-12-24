@@ -1,0 +1,40 @@
+{
+  "WebSocket": {
+    "request": {
+      "janus": "hangup",
+      "transaction": "ws-hangup",
+      "session_id": 101,
+      "handle_id": 202
+    },
+    "deliveries": [
+      {
+        "via": "frame",
+        "payload": {
+          "janus": "success",
+          "transaction": "ws-hangup",
+          "session_id": 101
+        }
+      }
+    ]
+  },
+  "REST": {
+    "request": {
+      "method": "POST",
+      "path": "/janus/101/202",
+      "body": {
+        "janus": "hangup",
+        "transaction": "rest-hangup"
+      }
+    },
+    "deliveries": [
+      {
+        "via": "response",
+        "payload": {
+          "janus": "success",
+          "transaction": "rest-hangup",
+          "session_id": 101
+        }
+      }
+    ]
+  }
+}

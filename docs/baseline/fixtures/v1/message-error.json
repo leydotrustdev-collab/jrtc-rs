@@ -1,0 +1,50 @@
+{
+  "WebSocket": {
+    "request": {
+      "janus": "message",
+      "transaction": "ws-message-error",
+      "session_id": 101,
+      "handle_id": 202,
+      "body": {}
+    },
+    "deliveries": [
+      {
+        "via": "frame",
+        "payload": {
+          "janus": "error",
+          "transaction": "ws-message-error",
+          "session_id": 101,
+          "error": {
+            "code": 458,
+            "reason": "synthetic"
+          }
+        }
+      }
+    ]
+  },
+  "REST": {
+    "request": {
+      "method": "POST",
+      "path": "/janus/101/202",
+      "body": {
+        "janus": "message",
+        "transaction": "rest-message-error",
+        "body": {}
+      }
+    },
+    "deliveries": [
+      {
+        "via": "response",
+        "payload": {
+          "janus": "error",
+          "transaction": "rest-message-error",
+          "session_id": 101,
+          "error": {
+            "code": 458,
+            "reason": "synthetic"
+          }
+        }
+      }
+    ]
+  }
+}

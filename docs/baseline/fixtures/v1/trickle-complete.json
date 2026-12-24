@@ -1,0 +1,46 @@
+{
+  "WebSocket": {
+    "request": {
+      "janus": "trickle",
+      "transaction": "ws-trickle-complete",
+      "session_id": 101,
+      "handle_id": 202,
+      "candidate": {
+        "completed": true
+      }
+    },
+    "deliveries": [
+      {
+        "via": "frame",
+        "payload": {
+          "janus": "ack",
+          "transaction": "ws-trickle-complete",
+          "session_id": 101
+        }
+      }
+    ]
+  },
+  "REST": {
+    "request": {
+      "method": "POST",
+      "path": "/janus/101/202",
+      "body": {
+        "janus": "trickle",
+        "transaction": "rest-trickle-complete",
+        "candidate": {
+          "completed": true
+        }
+      }
+    },
+    "deliveries": [
+      {
+        "via": "response",
+        "payload": {
+          "janus": "ack",
+          "transaction": "rest-trickle-complete",
+          "session_id": 101
+        }
+      }
+    ]
+  }
+}

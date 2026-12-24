@@ -1,0 +1,52 @@
+{
+  "WebSocket": {
+    "request": {
+      "janus": "message",
+      "transaction": "ws-message-sync",
+      "session_id": 101,
+      "handle_id": 202,
+      "body": {}
+    },
+    "deliveries": [
+      {
+        "via": "frame",
+        "payload": {
+          "janus": "success",
+          "transaction": "ws-message-sync",
+          "session_id": 101,
+          "sender": 202,
+          "plugindata": {
+            "plugin": "example.invalid.fixture",
+            "data": {}
+          }
+        }
+      }
+    ]
+  },
+  "REST": {
+    "request": {
+      "method": "POST",
+      "path": "/janus/101/202",
+      "body": {
+        "janus": "message",
+        "transaction": "rest-message-sync",
+        "body": {}
+      }
+    },
+    "deliveries": [
+      {
+        "via": "response",
+        "payload": {
+          "janus": "success",
+          "transaction": "rest-message-sync",
+          "session_id": 101,
+          "sender": 202,
+          "plugindata": {
+            "plugin": "example.invalid.fixture",
+            "data": {}
+          }
+        }
+      }
+    ]
+  }
+}

@@ -1,0 +1,11 @@
+/.gitattributes text eol=lf
+/.gitignore text eol=lf
+/.github/workflows/*.yml text eol=lf
+/Cargo.* text eol=lf
+/rust-toolchain.toml text eol=lf
+/LICENSE text eol=lf
+/README.md text eol=lf
+/src/**/*.rs text eol=lf
+/tests/**/*.rs text eol=lf
+/docs/baseline/** text eol=lf
+/docs/implementation/tracking/reports/JR-00.md text eol=lf

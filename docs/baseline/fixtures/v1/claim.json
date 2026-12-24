@@ -1,0 +1,39 @@
+{
+  "WebSocket": {
+    "request": {
+      "janus": "claim",
+      "transaction": "ws-claim",
+      "session_id": 101
+    },
+    "deliveries": [
+      {
+        "via": "frame",
+        "payload": {
+          "janus": "success",
+          "transaction": "ws-claim",
+          "session_id": 101
+        }
+      }
+    ]
+  },
+  "REST": {
+    "request": {
+      "method": "POST",
+      "path": "/janus/101",
+      "body": {
+        "janus": "claim",
+        "transaction": "rest-claim"
+      }
+    },
+    "deliveries": [
+      {
+        "via": "response",
+        "payload": {
+          "janus": "success",
+          "transaction": "rest-claim",
+          "session_id": 101
+        }
+      }
+    ]
+  }
+}

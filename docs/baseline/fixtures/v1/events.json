@@ -1,0 +1,174 @@
+{
+  "WebSocket": {
+    "deliveries": [
+      {
+        "via": "frame",
+        "payload": {
+          "janus": "event",
+          "session_id": 101,
+          "sender": 202,
+          "plugindata": {
+            "plugin": "example.invalid.fixture",
+            "data": {}
+          }
+        }
+      },
+      {
+        "via": "frame",
+        "payload": {
+          "janus": "trickle",
+          "session_id": 101,
+          "sender": 202,
+          "candidate": {
+            "candidate": "[candidate-A]",
+            "sdpMid": "0",
+            "sdpMLineIndex": 0
+          }
+        }
+      },
+      {
+        "via": "frame",
+        "payload": {
+          "janus": "trickle",
+          "session_id": 101,
+          "sender": 202,
+          "candidate": {
+            "completed": true
+          }
+        }
+      },
+      {
+        "via": "frame",
+        "payload": {
+          "janus": "webrtcup",
+          "session_id": 101,
+          "sender": 202
+        }
+      },
+      {
+        "via": "frame",
+        "payload": {
+          "janus": "media",
+          "session_id": 101,
+          "sender": 202,
+          "type": "audio",
+          "mid": "0",
+          "receiving": true
+        }
+      },
+      {
+        "via": "frame",
+        "payload": {
+          "janus": "slowlink",
+          "session_id": 101,
+          "sender": 202,
+          "media": "audio",
+          "mid": "0",
+          "uplink": false,
+          "lost": 2
+        }
+      },
+      {
+        "via": "frame",
+        "payload": {
+          "janus": "hangup",
+          "session_id": 101,
+          "sender": 202,
+          "reason": "synthetic"
+        }
+      },
+      {
+        "via": "frame",
+        "payload": {
+          "janus": "detached",
+          "session_id": 101,
+          "sender": 202
+        }
+      },
+      {
+        "via": "frame",
+        "payload": {
+          "janus": "timeout",
+          "session_id": 101
+        }
+      }
+    ]
+  },
+  "REST": {
+    "request": {
+      "method": "GET",
+      "path": "/janus/101?rid=2&maxev=16"
+    },
+    "deliveries": [
+      {
+        "via": "poll",
+        "payload": [
+          {
+            "janus": "event",
+            "session_id": 101,
+            "sender": 202,
+            "plugindata": {
+              "plugin": "example.invalid.fixture",
+              "data": {}
+            }
+          },
+          {
+            "janus": "trickle",
+            "session_id": 101,
+            "sender": 202,
+            "candidate": {
+              "candidate": "[candidate-A]",
+              "sdpMid": "0",
+              "sdpMLineIndex": 0
+            }
+          },
+          {
+            "janus": "trickle",
+            "session_id": 101,
+            "sender": 202,
+            "candidate": {
+              "completed": true
+            }
+          },
+          {
+            "janus": "webrtcup",
+            "session_id": 101,
+            "sender": 202
+          },
+          {
+            "janus": "media",
+            "session_id": 101,
+            "sender": 202,
+            "type": "audio",
+            "mid": "0",
+            "receiving": true
+          },
+          {
+            "janus": "slowlink",
+            "session_id": 101,
+            "sender": 202,
+            "media": "audio",
+            "mid": "0",
+            "uplink": false,
+            "lost": 2
+          },
+          {
+            "janus": "hangup",
+            "session_id": 101,
+            "sender": 202,
+            "reason": "synthetic"
+          },
+          {
+            "janus": "detached",
+            "session_id": 101,
+            "sender": 202
+          },
+          {
+            "janus": "timeout",
+            "session_id": 101
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -1,0 +1,49 @@
+{
+  "WebSocket": {
+    "request": {
+      "janus": "attach",
+      "transaction": "ws-attach",
+      "session_id": 101,
+      "plugin": "example.invalid.fixture",
+      "opaque_id": "fixture"
+    },
+    "deliveries": [
+      {
+        "via": "frame",
+        "payload": {
+          "janus": "success",
+          "transaction": "ws-attach",
+          "session_id": 101,
+          "data": {
+            "id": 202
+          }
+        }
+      }
+    ]
+  },
+  "REST": {
+    "request": {
+      "method": "POST",
+      "path": "/janus/101",
+      "body": {
+        "janus": "attach",
+        "transaction": "rest-attach",
+        "plugin": "example.invalid.fixture",
+        "opaque_id": "fixture"
+      }
+    },
+    "deliveries": [
+      {
+        "via": "response",
+        "payload": {
+          "janus": "success",
+          "transaction": "rest-attach",
+          "session_id": 101,
+          "data": {
+            "id": 202
+          }
+        }
+      }
+    ]
+  }
+}

@@ -1,0 +1,39 @@
+{
+  "WebSocket": {
+    "request": {
+      "janus": "keepalive",
+      "transaction": "ws-keepalive",
+      "session_id": 101
+    },
+    "deliveries": [
+      {
+        "via": "frame",
+        "payload": {
+          "janus": "ack",
+          "transaction": "ws-keepalive",
+          "session_id": 101
+        }
+      }
+    ]
+  },
+  "REST": {
+    "request": {
+      "method": "POST",
+      "path": "/janus/101",
+      "body": {
+        "janus": "keepalive",
+        "transaction": "rest-keepalive"
+      }
+    },
+    "deliveries": [
+      {
+        "via": "response",
+        "payload": {
+          "janus": "ack",
+          "transaction": "rest-keepalive",
+          "session_id": 101
+        }
+      }
+    ]
+  }
+}

@@ -1,0 +1,32 @@
+name: Rust baseline
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      RUSTDOCFLAGS: -D warnings
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the repository toolchain
+        run: rustup toolchain install 1.99.1 --profile minimal --component rustfmt,clippy --no-self-update
+      - name: Check the library and both feature selections
+        run: |
+          cargo build --locked --workspace
+          cargo fmt --all -- --check
+          cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+          cargo test --locked --workspace --all-features
+          cargo test --locked --workspace --no-default-features
+          cargo test --locked --workspace --doc --all-features
+          cargo doc --locked --workspace --all-features --no-deps
+          cargo tree --locked --workspace --all-features --edges all
+      - name: Verify frozen data and crate boundaries
+        shell: pwsh
+        run: ./docs/baseline/check-baseline.ps1

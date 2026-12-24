@@ -1,0 +1,36 @@
+{
+  "WebSocket": {
+    "request": {
+      "janus": "ping",
+      "transaction": "ws-ping"
+    },
+    "deliveries": [
+      {
+        "via": "frame",
+        "payload": {
+          "janus": "pong",
+          "transaction": "ws-ping"
+        }
+      }
+    ]
+  },
+  "REST": {
+    "request": {
+      "method": "POST",
+      "path": "/janus",
+      "body": {
+        "janus": "ping",
+        "transaction": "rest-ping"
+      }
+    },
+    "deliveries": [
+      {
+        "via": "response",
+        "payload": {
+          "janus": "pong",
+          "transaction": "rest-ping"
+        }
+      }
+    ]
+  }
+}

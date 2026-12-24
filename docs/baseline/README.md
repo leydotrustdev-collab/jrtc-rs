@@ -1,0 +1,55 @@
+# JR-00 source and contract baseline
+
+## Reproduce the source comparison
+
+Run `pwsh -NoProfile -File docs/baseline/verify-sources.ps1` at the project root with PowerShell 7.2+ and HTTPS access to GitHub codeload. Each [manifest](sources/) records the SHA-256 of the unmodified bytes of each listed archive entry, excluding the archive's enclosing directory. Archive metadata and line endings on a local checkout can differ. Both core manifests cover the entire file set. The integration and Janus manifests cover the listed evidence paths. No reference code runs in this check.
+
+| Source | Immutable reference | Scope and decision |
+|---|---|---|
+| Core A | [cdde8bdb718af71d86b075f74a3ce2b26f12585b](https://github.com/Leydotpy/jrtc/tree/cdde8bdb718af71d86b075f74a3ce2b26f12585b) | 75 files. Version 3.3.0 in both `pyproject.toml` and `uv.lock`. Governs every v1 fixture. |
+| Core B | [b0998af03c0702302855cc7c52c3dd53ac7a32af](https://github.com/Leydotpy/jrtc/tree/b0998af03c0702302855cc7c52c3dd53ac7a32af) | 73 files. SG-18 comparison only. Version 3.2.0 in packaging, 3.1.1 in its own lock. |
+| Integration | [SG-18 report](https://github.com/Leydotpy/jrtc-signalling/blob/463fb6e168f90da57caa95cf3188e756dba312d2/docs/implementation/tracking/reports/SG-18.md) | At `463fb6e168f90da57caa95cf3188e756dba312d2` the gateway's project and lock pin B, resolved there as 3.2.0. Five files checked. |
+| Janus | [v1.1.2](https://github.com/meetecho/janus-gateway/tree/e8d1395d3de9caa5e244605ec1a7281cd7d3ecf1) | Tag object `0fcd7693fa4d7cac0a45f3ab2c31530e6debb731` peels to `e8d1395d3de9caa5e244605ec1a7281cd7d3ecf1`. Ten files checked. `configure.ac` lines 73–75 give 1102 and 1.1.2. |
+
+[B to A](https://github.com/Leydotpy/jrtc/compare/b0998af03c0702302855cc7c52c3dd53ac7a32af...cdde8bdb718af71d86b075f74a3ce2b26f12585b) spans four commits. All 43 `src/` files and all 12 `tests/` files match byte for byte. Seven audit files changed or appeared. The other changes were only the package version on `pyproject.toml:9` and the local project version on `uv.lock:333`. Neither the direct dependency declarations nor third-party resolutions changed. Both require Python 3.12+ and declare Broka, Dispio, Logvista, Pydantic, websockets and HTTPX. Those dependencies have no place in the Rust scaffold. Reproduce B by immutable revision in the integration environment. Its standalone lock requires reconciliation by the integration owner before a standalone frozen B run. No lock was regenerated.
+
+Both [core licences](https://github.com/Leydotpy/jrtc/blob/cdde8bdb718af71d86b075f74a3ce2b26f12585b/LICENSE) read MIT, copyright 2026 Leydotpy, SHA-256 `d36b4ca1c521b578d4cd5724e797fc50084efbb326908213ae68ff00cef161c6`. Both package declarations specify MIT and include LICENSE. The independent Rust code, documentation and synthetic cases use MIT. [Janus COPYING](https://github.com/meetecho/janus-gateway/blob/e8d1395d3de9caa5e244605ec1a7281cd7d3ecf1/COPYING) contains GPL v3. Janus remains an external service. No implementation, tests, documentation text, recordings or third-party binaries were vendored.
+
+### Why this Janus release
+
+[Integration progress](https://github.com/Leydotpy/jrtc-signalling/blob/463fb6e168f90da57caa95cf3188e756dba312d2/docs/implementation/PROGRESS.md) records Janus 1.1.2 in SG-10. The [SG-18 workflow](https://github.com/Leydotpy/jrtc-signalling/blob/463fb6e168f90da57caa95cf3188e756dba312d2/.github/workflows/ci.yml) installed Janus by package name without an exact version. Use 1.1.2 as the **contract target**. An exact deployed image, SG-18 binary identity and runtime configuration remain unverified. The live test owner must record the actual build, package or image digest, enabled transports, TLS, authentication, session timeouts and trickle settings before comparison. Review a different version explicitly.
+
+The versioned [Janus documentation source](https://github.com/meetecho/janus-gateway/blob/e8d1395d3de9caa5e244605ec1a7281cd7d3ecf1/src/mainpage.dox) governs over the evolving [API guide](https://janus.conf.meetecho.com/docs/rest.html) and [auth guide](https://janus.conf.meetecho.com/docs/auth.html). Read lines 1094–1433 for routing and sessions, 1434–1745 for handles and events, 1746–1882 for WebSockets and 1960–2264 for authentication. Use the matching implementation to resolve reply details.
+
+## Reading the freeze
+
+[operations.csv](operations.csv) expands the six starter questions into 33 rows. Each [fixture](fixtures/v1/) is an independent synthetic exchange, indexed by transport. A suffix such as `-sync` selects a response or input variant, never a new wire verb. `events` groups inbound examples. `poll` is an idle session GET. Each CSV digest covers the whole referenced UTF-8 LF file, including the final newline. Changes to behaviour require a new fixture version and review.
+
+- The `anchors` column maps to pinned line numbers. `R` means A's `src/jrtc/models/request.py`. `J`, `H` and `I` mean Janus `src/janus.c`, `src/transports/janus_http.c` and `src/ice.c`. The [transport decision](transport.md) defines G, D, P and U. Source observations govern wire data. Ownership, failure policy, limits and ordering stress cases are design decisions.
+- `request` contains a WS object or an HTTP method, relative path and optional JSON body. `deliveries` is the order seen locally. `frame` is WS, `response` is the direct HTTP reply and `poll` is an independent GET result. Only the JSON payloads describe Janus. A poll delivering an event first is an adversarial scheduling case. There is no live trace claim.
+- All identities, transactions, plugin labels and reasons were invented. Numeric session S = 101 and handle H = 202 are local to a case. No auth values, addresses or media are included. `[omitted]` and `[candidate-A]` / `[candidate-B]` retain string positions only. They cannot negotiate media. `example.invalid.fixture` has no real handler. Server info is a projection with synthetic metadata and empty maps. Event samples illustrate independent notifications, without an asserted lifecycle order.
+- `T` is a nonempty transaction string (A allows 1–256 characters). S/H are positive JSON integers, never floats, booleans or numeric strings. Use decimal path segments in REST. Retain exact positive `u64` values locally. Python has no matching upper bound and the Janus random generator masks to 53 bits (`src/utils.c:92–93`). Large-value wire acceptance remains unverified. Browser decimal strings belong outside this SDK.
+- WS uses `janus-protocol` (`src/transports/janus_websockets.c:226–231`), with S/H in the envelope when required. HTTP POST uses root, session or session/handle paths and omits S/H in the body. `GET /janus/info` creates a server-side transaction (H1503–1519). Bind it to the HTTP request slot. A's HTTP client creates a local transaction then waits on it after dispatch by response transaction (`transport/http.py:264–306,324,461–468`). A generated server ID can miss that waiter. Do not reproduce that risk. Ping is a node probe. WS protocol ping frames also do not refresh a Janus session.
+- A correlated Janus `error` is terminal for any request. A successful envelope can carry a plugin-level failure. A plugin command owner must supply the completion rule for asynchronous `message`, including any plugin-specific failure. Neither an uncorrelated `event` nor an unrelated lifecycle notification completes a command. `hangup` closes the peer connection and retains the handle. `detach` removes the handle. `destroy` ends the session. Their immediate successes and their notifications have separate effects.
+
+## Source and test cross-checks
+
+All Python paths below are relative to [A](https://github.com/Leydotpy/jrtc/tree/cdde8bdb718af71d86b075f74a3ce2b26f12585b). Test names are source evidence only. No Python suite was executed.
+
+| Observation | Source under `src/jrtc/` | Test under `tests/` or gap |
+|---|---|---|
+| Strict positive IDs, tolerant inbound envelope and JSEP retained in the original event | `models/common.py:12–30,56–68`, `models/response.py:19–132,181–193` | `test_identifier_types.py:24–94`, `test_response_parser.py:6` |
+| ACK-only or deferred completion, dispatch before slow listeners | `transport/websocket.py:234–299,427–469`, `messaging/dispatcher.py:67–82,173–216`, `messaging/publisher.py:399` | `test_realtime_ingress.py:121,165,348,418,446` covers blocked consumers, out-of-order responses, listener lag and log safety |
+| Session and handle loss, cleanup and replacement owner | `session/base.py:230–255,343–418`, `session/websocket.py:58–132,141–178,195–271`, `manager.py:176,418` | `test_session_recovery.py:74,108,178,208,230,308,324`, `test_plugin_local_events.py:139,159` |
+| Singular candidate, ordered plural batch and explicit completion with no deferred event wait | `models/request.py:83–144`, `lib/plugins/base.py:495–546` | `test_ice_contract.py:54–150` includes 16 in one batch, invalid containers and strict boolean completion |
+| Poll slots, credential injection, object/array dispatch, ACK handling | `auth.py:13–59`, `transport/http.py:228–351,376–439,461–512` | `test_realtime_ingress.py:418` covers slow listeners. Early poll before POST, GET info matching and cancellation races still need direct transport tests. |
+| Distribution and import boundaries | `lib/plugins/base.py:84–114`, `manager.py` and packaging | `test_package_separation.py:43–113` and `test_dependency_hygiene.py:26–54` guide the boundary. No equivalent Python runtime is needed here. |
+
+## Differences requiring later verification
+
+| Owner | Decision or open check |
+|---|---|
+| Protocol maintainer | Preserve unknown inbound event data within limits, reject malformed required fields. Exercise large IDs, auth redaction and exact field presence. A permits JSEP pranswer and rollback. Janus J1433–1443 handles offer/answer here. Leave other types unqualified. Janus optional client-chosen create ID and attach loop index (J97–106) are outside A's ordinary request set. |
+| Negotiation owner | A permits up to 256 candidates per array. The browser's separate limit does not change that contract. A allows both SDP indexes to be absent, while I917–929 requires a mid or index for a candidate. Require at least one on send. Use only literal true for completion with no indexes. J1843–1866 can ACK before processing, and J1885–1899 ignores individual parse failures in a batch. Check both directions, connectivity and completion against real Janus. |
+| Transport and session maintainers | Verify GET info, partial writes, poll gaps, ACK/event reordering, claim configuration and generation fencing. A's local drop-oldest test does not justify losing critical events. Verify resync and queue bounds under pressure. |
+| External command and integration owners | Specify command-specific sync/async success, errors and repair reads outside core. Supply the reconciled historical environment and isolated services in the [workload plan](performance.md). No deployment, compatibility, throughput or recovery claim follows from these examples. |

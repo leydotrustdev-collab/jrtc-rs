@@ -1,0 +1,16 @@
+{
+  "REST": {
+    "request": {
+      "method": "GET",
+      "path": "/janus/101?rid=1&maxev=1"
+    },
+    "deliveries": [
+      {
+        "via": "poll",
+        "payload": {
+          "janus": "keepalive"
+        }
+      }
+    ]
+  }
+}

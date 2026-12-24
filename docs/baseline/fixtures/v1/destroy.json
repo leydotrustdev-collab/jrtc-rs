@@ -1,0 +1,39 @@
+{
+  "WebSocket": {
+    "request": {
+      "janus": "destroy",
+      "transaction": "ws-destroy",
+      "session_id": 101
+    },
+    "deliveries": [
+      {
+        "via": "frame",
+        "payload": {
+          "janus": "success",
+          "transaction": "ws-destroy",
+          "session_id": 101
+        }
+      }
+    ]
+  },
+  "REST": {
+    "request": {
+      "method": "POST",
+      "path": "/janus/101",
+      "body": {
+        "janus": "destroy",
+        "transaction": "rest-destroy"
+      }
+    },
+    "deliveries": [
+      {
+        "via": "response",
+        "payload": {
+          "janus": "success",
+          "transaction": "rest-destroy",
+          "session_id": 101
+        }
+      }
+    ]
+  }
+}

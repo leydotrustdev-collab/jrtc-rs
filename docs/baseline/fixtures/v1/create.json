@@ -1,0 +1,42 @@
+{
+  "WebSocket": {
+    "request": {
+      "janus": "create",
+      "transaction": "ws-create"
+    },
+    "deliveries": [
+      {
+        "via": "frame",
+        "payload": {
+          "janus": "success",
+          "transaction": "ws-create",
+          "data": {
+            "id": 101
+          }
+        }
+      }
+    ]
+  },
+  "REST": {
+    "request": {
+      "method": "POST",
+      "path": "/janus",
+      "body": {
+        "janus": "create",
+        "transaction": "rest-create"
+      }
+    },
+    "deliveries": [
+      {
+        "via": "response",
+        "payload": {
+          "janus": "success",
+          "transaction": "rest-create",
+          "data": {
+            "id": 101
+          }
+        }
+      }
+    ]
+  }
+}

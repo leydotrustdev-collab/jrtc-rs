@@ -1,0 +1,64 @@
+{
+  "WebSocket": {
+    "request": {
+      "janus": "trickle",
+      "transaction": "ws-trickle-batch",
+      "session_id": 101,
+      "handle_id": 202,
+      "candidates": [
+        {
+          "candidate": "[candidate-A]",
+          "sdpMid": "0",
+          "sdpMLineIndex": 0
+        },
+        {
+          "candidate": "[candidate-B]",
+          "sdpMid": "0",
+          "sdpMLineIndex": 0
+        }
+      ]
+    },
+    "deliveries": [
+      {
+        "via": "frame",
+        "payload": {
+          "janus": "ack",
+          "transaction": "ws-trickle-batch",
+          "session_id": 101
+        }
+      }
+    ]
+  },
+  "REST": {
+    "request": {
+      "method": "POST",
+      "path": "/janus/101/202",
+      "body": {
+        "janus": "trickle",
+        "transaction": "rest-trickle-batch",
+        "candidates": [
+          {
+            "candidate": "[candidate-A]",
+            "sdpMid": "0",
+            "sdpMLineIndex": 0
+          },
+          {
+            "candidate": "[candidate-B]",
+            "sdpMid": "0",
+            "sdpMLineIndex": 0
+          }
+        ]
+      }
+    },
+    "deliveries": [
+      {
+        "via": "response",
+        "payload": {
+          "janus": "ack",
+          "transaction": "rest-trickle-batch",
+          "session_id": 101
+        }
+      }
+    ]
+  }
+}

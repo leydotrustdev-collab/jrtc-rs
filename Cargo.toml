@@ -1,0 +1,11 @@
+[workspace]
+resolver = "3"
+
+[package]
+name = "jrtc-rs"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99.1"
+description = "Native Rust foundation for an ordinary Janus API client"
+license = "MIT"
+publish = false
