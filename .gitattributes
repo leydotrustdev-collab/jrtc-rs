@@ -7,5 +7,7 @@
 /README.md text eol=lf
 /src/**/*.rs text eol=lf
 /tests/**/*.rs text eol=lf
+/tests/fixtures/** text eol=lf
 /docs/baseline/** text eol=lf
 /docs/implementation/tracking/reports/JR-00.md text eol=lf
+/docs/implementation/tracking/reports/JR-01.md text eol=lf

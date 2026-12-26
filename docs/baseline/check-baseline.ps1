@@ -4,18 +4,35 @@ $ErrorActionPreference = 'Stop'
 $metadata = cargo metadata --locked --offline --format-version 1 --all-features
 if ($LASTEXITCODE) { throw 'Cargo metadata failed' }
 $graph = $metadata | ConvertFrom-Json
-$package = $graph.packages[0]
-if ($graph.packages.Count -ne 1 -or $package.name -ne 'jrtc-rs' -or
-    $package.dependencies.Count -or $package.links -or
+$package = $graph.packages | Where-Object { $_.id -eq $graph.resolve.root }
+$lock = Get-FileHash -LiteralPath Cargo.lock -Algorithm SHA256
+if ($lock.Hash -ne '57981B9C1C0D89477EEDC51AE0A1CDCCD25B7AC29B0BBBDD1117BE334B75AE4A' -or
+    $graph.workspace_members.Count -ne 1 -or $package.name -ne 'jrtc-rs' -or
+    (($package.dependencies.name | Sort-Object) -join ',') -cne 'serde,serde_json' -or
+    $package.links -or
     $package.targets.kind -contains 'custom-build' -or $package.publish -isnot [array] -or
     $package.publish.Count -or $package.license -ne 'MIT') {
     throw 'Review required for a change to the dependency, licence or build boundary'
+}
+$external = @($graph.packages | Where-Object { $_.id -ne $package.id })
+if ($external.Count -ne 11) { throw 'Unexpected dependency count' }
+foreach ($crate in $external) {
+    $licence = switch ($crate.name) {
+        'memchr' { 'Unlicense OR MIT' }
+        'unicode-ident' { '(MIT OR Apache-2.0) AND Unicode-3.0' }
+        'zmij' { 'MIT' }
+        default { 'MIT OR Apache-2.0' }
+    }
+    if ($crate.source -cne 'registry+https://github.com/rust-lang/crates.io-index' -or
+        $crate.links -or $crate.license -cne $licence) {
+        throw "Unexpected source, native linkage or licence for $($crate.name)"
+    }
 }
 $production = Get-ChildItem src -Recurse -File
 if ($production | Select-String -Pattern 'janus\.plugin\.|\b(broka|pyo3|python|kafka|redis|extern)\b') {
     throw 'Review production source for a plugin, broker or foreign runtime dependency'
 }
-'jrtc-rs only, zero dependencies, no build script, no publication, source boundary scan clean'
+'jrtc-rs, 2 direct dependencies, 11 locked crates, licences checked, no root build script or publication, source boundary scan clean'
 
 $rows = Import-Csv -LiteralPath "$PSScriptRoot/operations.csv"
 foreach ($row in $rows) {
