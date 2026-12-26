@@ -411,3 +411,111 @@ fn diagnostics_do_not_expose_secrets_or_untrusted_text() {
     );
     assert!(!log.contains(marker));
 }
+
+#[test]
+fn outbound_nul_is_rejected_in_identifiers_keys_and_nested_values() {
+    let mut attach = json!({"janus":"attach","session_id":1,"transaction":"t","plugin":"p"});
+    let mut message = base("message");
+    message["body"] = json!({});
+    for bad in ["\0", "a\0b", "end\0"] {
+        let mut typed = request(&attach).unwrap();
+        let Operation::Attach { opaque_id, .. } = &mut typed.operation else {
+            panic!()
+        };
+        *opaque_id = Some(bad.to_owned());
+        let mut parsed = attach.clone();
+        parsed["opaque_id"] = json!(bad);
+        reject_outbound(&parsed, &typed);
+
+        for body in [
+            json!({(bad):1}),
+            json!({"a":bad}),
+            json!({"a":[{(bad):true}]}),
+            json!({"a":[{"b":[bad]}]}),
+        ] {
+            let mut typed = request(&message).unwrap();
+            let Operation::Message { body: fields, .. } = &mut typed.operation else {
+                panic!()
+            };
+            *fields = body.as_object().unwrap().clone();
+            let mut parsed = message.clone();
+            parsed["body"] = body;
+            reject_outbound(&parsed, &typed);
+        }
+    }
+    // A literal backslash and five following characters must survive.
+    attach["opaque_id"] = json!(r"\u0000");
+    message["body"] = json!({r"\u0000":[null, r"\u0000"]});
+    round_trip(&attach);
+    round_trip(&message);
+}
+
+fn reject_outbound(parsed: &Value, typed: &Request) {
+    assert_eq!(request(parsed).unwrap_err(), Error::InvalidMessage);
+    for transport in [Transport::WebSocket, Transport::Rest] {
+        assert_eq!(
+            typed
+                .encode(transport, &Credentials::default())
+                .unwrap_err(),
+            Error::InvalidMessage
+        );
+    }
+}
+
+#[test]
+fn extension_numbers_survive_direct_and_poll_round_trips() {
+    // Compare against literals so the test oracle cannot round an input too.
+    for number in [
+        "18446744073709551617",
+        "18446744073709551618",
+        "-9223372036854775809",
+        "9007199254740993.5",
+        "0.10000000000000000001",
+        "1e-400",
+        "1e+400",
+    ] {
+        let raw = format!(r#"{{"janus":"future","n":{number}}}"#);
+        let direct = Response::decode(raw.as_bytes()).unwrap();
+        assert_eq!(direct.fields()["n"].to_string(), number);
+        assert_eq!(direct.encode().unwrap().as_bytes(), raw.as_bytes());
+        let poll = format!(r#"[{{"janus":"ack","n":{number}}},{raw}]"#);
+        let replies = PollReply::decode(poll.as_bytes()).unwrap();
+        assert_eq!(replies.encode().unwrap().as_bytes(), poll.as_bytes());
+    }
+}
+
+#[test]
+fn opaque_numbers_and_ordinary_object_keys_remain_distinct() {
+    // A wire object must never be interpreted as Serde's internal number marker.
+    let data = r#"{"n":18446744073709551617,"obj":{"$serde_json::private::Number":"7"}}"#;
+    let event =
+        format!(r#"{{"janus":"event","sender":2,"plugindata":{{"plugin":"p","data":{data}}}}}"#);
+    let reply = Response::decode(event.as_bytes()).unwrap();
+    let Reply::Event { plugin, .. } = reply.reply() else {
+        panic!()
+    };
+    assert_eq!(plugin.data["obj"]["$serde_json::private::Number"], "7");
+    assert_eq!(plugin.data["n"].to_string(), "18446744073709551617");
+    let input = format!(
+        r#"{{"janus":"message","transaction":"t","session_id":1,"handle_id":2,"body":{data}}}"#
+    );
+    let message = Request::decode(input.as_bytes()).unwrap();
+    let encoded = message
+        .encode(Transport::Rest, &Credentials::default())
+        .unwrap();
+    assert!(
+        std::str::from_utf8(encoded.body().unwrap())
+            .unwrap()
+            .contains(data)
+    );
+    let spoof = br#"{"janus":"ack","session_id":{"$serde_json::private::Number":"7"}}"#;
+    assert!(Response::decode(spoof).is_err());
+    let duplicate = br#"{"janus":"ack","ext":{"$serde_json::private::Number":"7","$serde_json::private::Number":"8"}}"#;
+    assert!(Response::decode(duplicate).is_err());
+    let deep = format!(
+        r#"{{"janus":"ack","ext":{}1e-400{}}}"#,
+        "[".repeat(MAX_DEPTH - 1),
+        "]".repeat(MAX_DEPTH - 1)
+    );
+    Response::decode(deep.as_bytes()).unwrap();
+}

@@ -1,6 +1,6 @@
 use super::{Error, MAX_BYTES, MAX_DEPTH, Object, Result};
 use serde::{
-    Serialize,
+    Deserialize, Serialize,
     de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor},
 };
 use serde_json::Value;
@@ -37,25 +37,66 @@ impl io::Write for Wire {
     }
 }
 
-// Stop at the configured depth before descending into a caller-supplied body.
-pub(super) fn check_depth(value: &Value, remaining: usize) -> Result<()> {
+// Janus uses Jansson without JSON_ALLOW_NUL. Inspect decoded strings so a
+// literal backslash followed by "u0000" remains valid.
+pub(super) fn check_fields(fields: &Object, remaining: usize) -> Result<()> {
+    for (name, value) in fields {
+        if name.contains('\0') {
+            return Err(Error::InvalidMessage);
+        }
+        check_value(value, remaining)?;
+    }
+    Ok(())
+}
+
+fn check_value(value: &Value, remaining: usize) -> Result<()> {
     let next = || remaining.checked_sub(1).ok_or(Error::Limit);
     match value {
         Value::Array(items) => {
             let depth = next()?;
             for item in items {
-                check_depth(item, depth)?;
+                check_value(item, depth)?;
             }
         }
-        Value::Object(fields) => {
-            let depth = next()?;
-            for item in fields.values() {
-                check_depth(item, depth)?;
-            }
-        }
+        Value::Object(fields) => check_fields(fields, next()?)?,
+        Value::String(s) if s.contains('\0') => return Err(Error::InvalidMessage),
         _ => {}
     }
     Ok(())
+}
+
+// With arbitrary_precision, serde_json delivers non-native numbers via a
+// synthetic single-entry map. A real JSON object key supports the requested
+// newtype wrapper, whereas the synthetic key is delivered directly as a str.
+// Matching the key text would let a user-supplied object impersonate a number.
+enum Key {
+    Field(String),
+    Number,
+}
+
+impl<'de> Deserialize<'de> for Key {
+    fn deserialize<D: de::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        struct KeyVisitor;
+        impl<'de> Visitor<'de> for KeyVisitor {
+            type Value = Key;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("an object key or a number marker")
+            }
+
+            fn visit_newtype_struct<D: de::Deserializer<'de>>(
+                self,
+                d: D,
+            ) -> std::result::Result<Key, D::Error> {
+                String::deserialize(d).map(Key::Field)
+            }
+
+            fn visit_borrowed_str<E>(self, _: &'de str) -> std::result::Result<Key, E> {
+                Ok(Key::Number)
+            }
+        }
+        d.deserialize_newtype_struct("Key", KeyVisitor)
+    }
 }
 
 // A plain Value would silently replace duplicate keys, including escaped aliases.
@@ -99,18 +140,28 @@ impl<'de> Visitor<'de> for Checked {
     fn visit_i64<E>(self, v: i64) -> std::result::Result<Value, E> {
         Ok(Value::from(v))
     }
-    fn visit_f64<E>(self, v: f64) -> std::result::Result<Value, E> {
-        Ok(Value::from(v))
-    }
 
     fn visit_map<M: MapAccess<'de>>(self, mut input: M) -> std::result::Result<Value, M::Error> {
+        let mut key = match input.next_key::<Key>()? {
+            Some(Key::Number) => {
+                // A scalar does not consume a level of the container depth budget.
+                let number = input
+                    .next_value::<String>()?
+                    .parse()
+                    .map_err(de::Error::custom)?;
+                return Ok(Value::Number(number));
+            }
+            Some(Key::Field(name)) => Some(name),
+            None => None,
+        };
         let child = self.child()?;
         let mut fields = Object::new();
-        while let Some(key) = input.next_key::<String>()? {
-            if fields.contains_key(&key) {
+        while let Some(name) = key {
+            if fields.contains_key(&name) {
                 return Err(de::Error::custom("duplicate field"));
             }
-            fields.insert(key, input.next_value_seed(child)?);
+            fields.insert(name, input.next_value_seed(child)?);
+            key = input.next_key()?;
         }
         Ok(Value::Object(fields))
     }

@@ -175,11 +175,16 @@ fn object<T: DeserializeOwned>(value: &Value) -> Result<T> {
 }
 
 fn plugin(value: &Value) -> Result<PluginData> {
-    let plugin: PluginData = object(value)?;
-    if plugin.plugin.is_empty() {
+    let plugin: String = field(required(value, "plugin")?)?;
+    if plugin.is_empty() {
         return Err(Error::InvalidMessage);
     }
-    Ok(plugin)
+    // Keep opaque data verbatim, including keys that look like Serde markers.
+    let data = required(value, "data")?
+        .as_object()
+        .ok_or(Error::InvalidMessage)?
+        .clone();
+    Ok(PluginData { plugin, data })
 }
 
 fn ice(value: &Value) -> Result<Trickle> {

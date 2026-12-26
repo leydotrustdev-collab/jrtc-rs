@@ -168,7 +168,11 @@ impl Request {
             "message" => Operation::Message {
                 session_id: take(&mut map, "session_id")?,
                 handle_id: take(&mut map, "handle_id")?,
-                body: take(&mut map, "body")?,
+                // Move the checked JSON without deserializing opaque numbers or keys again.
+                body: match map.remove("body") {
+                    Some(Value::Object(body)) => body,
+                    _ => return Err(Error::InvalidMessage),
+                },
                 jsep: map
                     .remove("jsep")
                     .map(|v| strict(&v, &["type", "sdp", "trickle", "restart"]))
@@ -231,8 +235,15 @@ impl Request {
 impl Operation {
     fn validate(&self) -> Result<()> {
         match self {
-            Self::Attach { plugin, .. } if plugin.trim().is_empty() || plugin.contains('\0') => {
-                return Err(Error::InvalidMessage);
+            Self::Attach {
+                plugin, opaque_id, ..
+            } => {
+                if plugin.trim().is_empty()
+                    || plugin.contains('\0')
+                    || opaque_id.as_ref().is_some_and(|id| id.contains('\0'))
+                {
+                    return Err(Error::InvalidMessage);
+                }
             }
             Self::Message { body, jsep, .. } => {
                 if let Some(jsep) = jsep
@@ -242,9 +253,7 @@ impl Operation {
                 {
                     return Err(Error::InvalidMessage);
                 }
-                for value in body.values() {
-                    wire::check_depth(value, MAX_DEPTH - 2)?;
-                }
+                wire::check_fields(body, MAX_DEPTH - 2)?;
             }
             Self::Trickle { ice, .. } => match ice {
                 Trickle::Complete => {}
