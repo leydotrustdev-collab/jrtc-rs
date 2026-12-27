@@ -83,14 +83,14 @@ async fn supervise(
                 match result {
                     Err(error) => error,
                     Ok(()) => {
-                        // The writer and its receiver are gone. The codec queued
-                        // one Close reply behind any bytes already in flight.
-                        // Flushing it must never extend an existing write deadline.
+                        // After a peer Close the codec has queued the reply.
+                        // Closing the sink flushes it and drives TLS close_notify
+                        // under the same deadline as any in-flight write.
                         let limit =
                             Instant::now() + config.write_timeout.min(Duration::from_secs(5));
                         let deadline = in_flight.map_or(limit, |d| d.min(limit));
                         if deadline <= Instant::now()
-                            || timeout_at(deadline, sink.flush()).await.is_err()
+                            || timeout_at(deadline, sink.close()).await.is_err()
                         {
                             Error::WriteTimeout
                         } else {
@@ -133,7 +133,7 @@ enum Control {
     Flush,
 }
 
-// Only a valid peer Close needs a final flush by the supervisor.
+// Only a valid peer Close needs an orderly shutdown by the supervisor.
 async fn read(
     mut stream: SplitStream<Stream>,
     generation: u64,

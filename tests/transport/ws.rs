@@ -13,6 +13,7 @@ use tokio::{
     net::{TcpListener, TcpStream},
     time::{Instant, timeout},
 };
+use tokio_rustls::rustls;
 use tokio_tungstenite::{
     WebSocketStream, accept_hdr_async,
     tungstenite::{
@@ -218,41 +219,91 @@ async fn writer_rejects_expiry_and_saturation_before_io() {
     }
 }
 
-#[tokio::test]
-async fn tls_accepts_only_a_trusted_matching_certificate() {
+async fn tls_pair(
+    identity: &str,
+    trust: bool,
+    versions: &[&'static rustls::SupportedProtocolVersion],
+) -> (
+    Connection,
+    std::io::Result<tokio_rustls::server::TlsStream<TcpStream>>,
+) {
     use tokio_rustls::{
         TlsAcceptor,
         rustls::{ServerConfig, pki_types::PrivatePkcs8KeyDer},
     };
+    let (server, _) = local().await;
+    let generated = rcgen::generate_simple_self_signed(vec![identity.to_string()]).unwrap();
+    let der = generated.cert.der().clone();
+    let key = PrivatePkcs8KeyDer::from(generated.signing_key.serialize_der());
+    #[expect(
+        deprecated,
+        reason = "mirror the client's pinned conventional TLS provider"
+    )]
+    let provider = tokio_rustls::rustls::crypto::ring::default_provider();
+    let tls = ServerConfig::builder_with_provider(provider.into())
+        .with_protocol_versions(versions)
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![der.clone()], key.into())
+        .unwrap();
+    let acceptor = TlsAcceptor::from(std::sync::Arc::new(tls));
+    let mut cfg = Config::new(&format!("wss://{}/janus", server.local_addr().unwrap())).unwrap();
+    if trust {
+        cfg = cfg.with_root(der.to_vec()).unwrap();
+    }
+    let c = Connection::start(cfg).unwrap();
+    let (socket, _) = timeout(WAIT, server.accept()).await.unwrap().unwrap();
+    let server_side = timeout(WAIT, acceptor.accept(socket)).await.unwrap();
+    (c, server_side)
+}
+
+async fn assert_tls_close_notify(version: &'static rustls::SupportedProtocolVersion) {
+    use tokio_tungstenite::tungstenite::protocol::{CloseFrame, frame::coding::CloseCode};
+
+    let (mut c, server_side) = tls_pair("127.0.0.1", true, &[version]).await;
+    let tls = server_side.unwrap();
+    assert_eq!(tls.get_ref().1.protocol_version(), Some(version.version));
+    let mut peer = timeout(WAIT, upgrade(tls)).await.unwrap();
+    assert_eq!(timeout(WAIT, c.wait_open()).await.unwrap().unwrap(), 1);
+
+    let close = Message::Close(Some(CloseFrame {
+        code: CloseCode::Normal,
+        reason: "".into(),
+    }));
+    peer.send(close.clone()).await.unwrap();
+    let reply = timeout(WAIT, peer.next()).await.unwrap().unwrap().unwrap();
+    assert_eq!(reply, close);
+
+    // Read the TLS stream directly. WebSocket EOF alone cannot establish
+    // that the client sent close_notify before dropping the socket.
+    let mut byte = [0u8; 1];
+    let eof = timeout(WAIT, peer.get_mut().read(&mut byte))
+        .await
+        .expect("TLS shutdown timed out")
+        .expect("missing TLS close_notify after WebSocket Close");
+    assert_eq!(eof, 0);
+    assert_eq!(end(&mut c).await, Error::Disconnected);
+    joined(&mut c).await;
+}
+
+#[tokio::test]
+async fn tls12_peer_close_sends_close_notify() {
+    assert_tls_close_notify(&rustls::version::TLS12).await;
+}
+
+#[tokio::test]
+async fn tls13_peer_close_sends_close_notify() {
+    assert_tls_close_notify(&rustls::version::TLS13).await;
+}
+
+#[tokio::test]
+async fn tls_accepts_only_a_trusted_matching_certificate() {
     for (identity, trust, ok) in [
         ("127.0.0.1", true, true),
         ("127.0.0.1", false, false),
         ("unrelated.invalid", true, false),
     ] {
-        let (server, _) = local().await;
-        let generated = rcgen::generate_simple_self_signed(vec![identity.to_string()]).unwrap();
-        let der = generated.cert.der().clone();
-        let key = PrivatePkcs8KeyDer::from(generated.signing_key.serialize_der());
-        #[expect(
-            deprecated,
-            reason = "mirror the client's pinned conventional TLS provider"
-        )]
-        let provider = tokio_rustls::rustls::crypto::ring::default_provider();
-        let tls = ServerConfig::builder_with_provider(provider.into())
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_no_client_auth()
-            .with_single_cert(vec![der.clone()], key.into())
-            .unwrap();
-        let acceptor = TlsAcceptor::from(std::sync::Arc::new(tls));
-        let mut cfg =
-            Config::new(&format!("wss://{}/janus", server.local_addr().unwrap())).unwrap();
-        if trust {
-            cfg = cfg.with_root(der.to_vec()).unwrap();
-        }
-        let mut c = Connection::start(cfg).unwrap();
-        let (socket, _) = timeout(WAIT, server.accept()).await.unwrap().unwrap();
-        let server_side = timeout(WAIT, acceptor.accept(socket)).await.unwrap();
+        let (mut c, server_side) = tls_pair(identity, trust, rustls::DEFAULT_VERSIONS).await;
         if ok {
             let mut peer = upgrade(server_side.unwrap()).await;
             assert_eq!(timeout(WAIT, c.wait_open()).await.unwrap().unwrap(), 1);
