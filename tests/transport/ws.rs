@@ -114,6 +114,30 @@ async fn ordinary_handshake_round_trip_and_disconnect() {
 }
 
 #[tokio::test]
+async fn peer_close_is_acknowledged_before_disconnect() {
+    use tokio_tungstenite::tungstenite::protocol::{CloseFrame, frame::coding::CloseCode};
+
+    for code in [Some(CloseCode::Normal), None] {
+        let (server, cfg) = local().await;
+        let mut c = Connection::start(cfg).unwrap();
+        let (mut peer, g) = pair(&server, &mut c).await;
+        let close = Message::Close(code.map(|code| CloseFrame {
+            code,
+            reason: "".into(),
+        }));
+        peer.send(close.clone()).await.unwrap();
+        let reply = timeout(WAIT, peer.next()).await.unwrap().unwrap().unwrap();
+        assert_eq!(reply, close);
+        assert_eq!(end(&mut c).await, Error::Disconnected);
+        assert_eq!(
+            c.writer().try_send(g, ping(), Instant::now() + WAIT).err(),
+            Some(TransportError::Unsent(Failure::Disconnected))
+        );
+        joined(&mut c).await;
+    }
+}
+
+#[tokio::test]
 async fn exact_subprotocol_is_mandatory() {
     for selection in [
         None,
@@ -470,26 +494,40 @@ async fn shutdown_interrupts_stalled_reader_open_and_recovery() {
 
 #[tokio::test]
 async fn stalled_remote_reader_cannot_keep_writes_alive_after_shutdown() {
-    blocked_writer(false).await;
+    blocked_writer(Stop::Shutdown).await;
 }
 
 #[tokio::test]
 async fn stalled_write_is_ambiguous_at_deadline() {
-    blocked_writer(true).await;
+    blocked_writer(Stop::WriteTimeout).await;
 }
 
-async fn blocked_writer(expire: bool) {
+#[tokio::test]
+async fn stalled_peer_close_is_bounded_and_interruptible() {
+    blocked_writer(Stop::CloseTimeout).await;
+    blocked_writer(Stop::CancelClose).await;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stop {
+    Shutdown,
+    WriteTimeout,
+    CloseTimeout,
+    CancelClose,
+}
+
+async fn blocked_writer(stop: Stop) {
     use jrtc_rs::protocol::{HandleId, Object, SessionId};
     let socket = tokio::net::TcpSocket::new_v4().unwrap();
     socket.set_recv_buffer_size(1024).unwrap();
     socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
     let server = socket.listen(1).unwrap();
     let mut cfg = Config::new(&format!("ws://{}/janus", server.local_addr().unwrap())).unwrap();
-    if expire {
+    if matches!(stop, Stop::WriteTimeout | Stop::CloseTimeout) {
         cfg.write_timeout = Duration::from_millis(750);
     }
     let mut c = Connection::start(cfg).unwrap();
-    let (_stalled, g) = pair(&server, &mut c).await;
+    let (mut stalled, g) = pair(&server, &mut c).await;
     let mut body = Object::new();
     body.insert("pad".into(), "x".repeat(900_000).into());
     let mut req = Request {
@@ -517,16 +555,43 @@ async fn blocked_writer(expire: bool) {
     let live = c.monitor().snapshot();
     assert!(live.outbound.items > 0);
     assert!(live.outbound.peak_bytes <= 4 * 1024 * 1024);
-    if expire {
+    if matches!(stop, Stop::CloseTimeout | Stop::CancelClose) {
+        // Send Close without draining the peer's receive window. The actor
+        // must cut off writes even while its reply is blocked in the codec.
+        stalled.send(Message::Close(None)).await.unwrap();
+        timeout(WAIT, async {
+            while c.monitor().snapshot().outbound.items != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(c.monitor().snapshot().tasks, 1);
+        assert_eq!(c.monitor().snapshot().workers, 0);
+        assert_eq!(
+            c.writer().try_send(g, ping(), Instant::now() + WAIT).err(),
+            Some(TransportError::Unsent(Failure::Disconnected))
+        );
+    }
+    if stop == Stop::CloseTimeout {
+        // The old generation cannot be handed out during its final flush.
+        assert_eq!(
+            timeout(WAIT, c.wait_open()).await.unwrap(),
+            Err(Error::WriteTimeout)
+        );
+    } else if stop == Stop::WriteTimeout {
         assert_eq!(end(&mut c).await, Error::WriteTimeout);
     }
     joined(&mut c).await;
+    if stop == Stop::CancelClose {
+        assert_eq!(c.state().phase, Phase::Stopped(None));
+    }
     let mut ambiguous = 0;
     for r in receipts {
         match timeout(WAIT, r.wait()).await.unwrap() {
             Ok(()) | Err(TransportError::Unsent(_)) => {}
             Err(TransportError::UnknownOutcome(reason)) => {
-                let expected = if expire {
+                let expected = if stop == Stop::WriteTimeout {
                     Failure::Timeout
                 } else {
                     Failure::Disconnected
@@ -538,7 +603,7 @@ async fn blocked_writer(expire: bool) {
     }
     assert_eq!(ambiguous, 1);
     println!(
-        "blocked writer before={live:?}, after={:?}",
+        "blocked writer stop={stop:?} before={live:?}, after={:?}",
         c.monitor().snapshot()
     );
 }

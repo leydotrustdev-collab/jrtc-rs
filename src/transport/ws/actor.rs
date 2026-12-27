@@ -65,8 +65,9 @@ async fn supervise(
                 generation += 1;
                 let (tx, rx) = mpsc::channel(config.outbound.items);
                 let (control, commands) = mpsc::channel(8);
-                let (sink, stream) = socket.split();
-                let _workers = monitor.workers();
+                let (mut sink, stream) = socket.split();
+                let mut in_flight = None;
+                let workers = monitor.workers();
                 link.send_replace(Link {
                     state: State {
                         generation,
@@ -74,9 +75,28 @@ async fn supervise(
                     },
                     writes: Some(tx),
                 });
-                tokio::select! {
-                    e = read(stream, generation, events, control, config, monitor) => e,
-                    e = write(sink, rx, commands, config.write_timeout) => e,
+                let result = tokio::select! {
+                    result = read(stream, generation, events, control, config, monitor) => result,
+                    e = write(&mut sink, rx, commands, config.write_timeout, &mut in_flight) => Err(e),
+                };
+                drop(workers);
+                match result {
+                    Err(error) => error,
+                    Ok(()) => {
+                        // The writer and its receiver are gone. The codec queued
+                        // one Close reply behind any bytes already in flight.
+                        // Flushing it must never extend an existing write deadline.
+                        let limit =
+                            Instant::now() + config.write_timeout.min(Duration::from_secs(5));
+                        let deadline = in_flight.map_or(limit, |d| d.min(limit));
+                        if deadline <= Instant::now()
+                            || timeout_at(deadline, sink.flush()).await.is_err()
+                        {
+                            Error::WriteTimeout
+                        } else {
+                            Error::Disconnected
+                        }
+                    }
                 }
             }
         };
@@ -113,6 +133,7 @@ enum Control {
     Flush,
 }
 
+// Only a valid peer Close needs a final flush by the supervisor.
 async fn read(
     mut stream: SplitStream<Stream>,
     generation: u64,
@@ -120,7 +141,7 @@ async fn read(
     control: mpsc::Sender<Control>,
     config: &Config,
     monitor: &Monitor,
-) -> Error {
+) -> Result<(), Error> {
     let mut expected = None;
     let mut due = Instant::now() + config.ping_interval;
     loop {
@@ -128,11 +149,11 @@ async fn read(
             biased;
             _ = sleep_until(due) => {
                 if expected.is_some() {
-                    return Error::PingTimeout;
+                    return Err(Error::PingTimeout);
                 }
                 let token = fastrand::u64(..).to_be_bytes();
                 if control.try_send(Control::Ping(token)).is_err() {
-                    return Error::Overloaded;
+                    return Err(Error::Overloaded);
                 }
                 expected = Some(token);
                 due = Instant::now() + config.ping_timeout;
@@ -143,19 +164,19 @@ async fn read(
         let msg = match next {
             Some(Ok(msg)) => msg,
             Some(Err(tokio_websockets::Error::PayloadTooLong { .. })) => {
-                return Error::Protocol(protocol::Error::Limit);
+                return Err(Error::Protocol(protocol::Error::Limit));
             }
-            Some(Err(tokio_websockets::Error::Protocol(_))) => return Error::InvalidFrame,
-            _ => return Error::Disconnected,
+            Some(Err(tokio_websockets::Error::Protocol(_))) => return Err(Error::InvalidFrame),
+            _ => return Err(Error::Disconnected),
         };
         if msg.is_close() {
-            return Error::Disconnected;
+            return Ok(());
         }
         if msg.is_ping() {
             // The codec queues the automatic pong. Limit outstanding control
             // frames even when the peer stops reading.
             if control.try_send(Control::Flush).is_err() {
-                return Error::Overloaded;
+                return Err(Error::Overloaded);
             }
         } else if msg.is_pong() {
             if expected
@@ -168,11 +189,9 @@ async fn read(
         } else if msg.is_text() {
             let bytes = &msg.as_payload()[..];
             let Some(permit) = monitor.reserve(Side::Inbound, bytes.len(), config.inbound) else {
-                return Error::Overloaded;
+                return Err(Error::Overloaded);
             };
-            if let Err(e) = Response::decode(bytes) {
-                return Error::Protocol(e);
-            }
+            Response::decode(bytes).map_err(Error::Protocol)?;
             // Retain only the exact wire allocation, not a parsed tree or a slice
             // of a larger receive buffer. Never wait for a consumer on this path.
             let frame = Frame {
@@ -180,10 +199,10 @@ async fn read(
                 bytes: bytes.into(),
             };
             if events.try_send((frame, permit)).is_err() {
-                return Error::Overloaded;
+                return Err(Error::Overloaded);
             }
         } else {
-            return Error::InvalidFrame;
+            return Err(Error::InvalidFrame);
         }
         // Ready streams must yield even when fed entirely from a codec buffer.
         tokio::task::yield_now().await;
@@ -191,10 +210,11 @@ async fn read(
 }
 
 async fn write(
-    mut sink: SplitSink<Stream, Message>,
+    sink: &mut SplitSink<Stream, Message>,
     mut rx: mpsc::Receiver<Write>,
     mut control: mpsc::Receiver<Control>,
     budget: Duration,
+    in_flight: &mut Option<Instant>,
 ) -> Error {
     loop {
         tokio::select! {
@@ -205,7 +225,9 @@ async fn write(
                         Control::Flush => sink.flush().await,
                     }
                 };
-                match timeout(budget, flush).await {
+                let deadline = Instant::now() + budget;
+                *in_flight = Some(deadline);
+                match timeout_at(deadline, flush).await {
                     Err(_) => return Error::WriteTimeout,
                     Ok(Err(_)) => return Error::Disconnected,
                     Ok(Ok(())) => {}
@@ -217,6 +239,7 @@ async fn write(
                     w.finish(Err(TransportError::Unsent(Failure::Timeout)));
                 } else if w.receipt.as_ref().is_some_and(|r| !r.is_closed()) {
                     let deadline = w.deadline.min(now + budget);
+                    *in_flight = Some(deadline);
                     let payload = String::from(std::mem::take(&mut w.payload));
                     w.started = true;
                     match timeout_at(deadline, sink.send(Message::text(payload))).await {
@@ -230,6 +253,7 @@ async fn write(
                 }
             }
         }
+        *in_flight = None;
         tokio::task::yield_now().await;
     }
 }

@@ -185,7 +185,8 @@ impl std::error::Error for Error {}
 pub enum Phase {
     /// Opening a new socket.
     Opening,
-    /// Application writes are accepted for this generation.
+    /// Upgrade complete. A peer Close fences writes before the final
+    /// state transition while the acknowledgement is being flushed.
     Open,
     /// Waiting to retry after a transient failure.
     Backoff(Error),
@@ -300,8 +301,10 @@ impl Writer {
             let link = self.link.borrow();
             link.writes
                 .as_ref()
-                .filter(|_| {
-                    link.state.generation == generation && !self.closing.load(Ordering::Acquire)
+                .filter(|tx| {
+                    link.state.generation == generation
+                        && !self.closing.load(Ordering::Acquire)
+                        && !tx.is_closed()
                 })
                 .ok_or(Unsent(Failure::Disconnected))?
                 .clone()
@@ -389,13 +392,18 @@ impl Connection {
     }
     /// Wait for an open generation or a terminal failure.
     pub async fn wait_open(&mut self) -> Result<u64, Error> {
-        let mut state = self.state();
         loop {
-            match state.phase {
-                Phase::Open => return Ok(state.generation),
-                Phase::Stopped(error) => return Err(error.unwrap_or(Error::Disconnected)),
-                _ => state = self.changed().await,
+            if let Phase::Stopped(error) = self.state().phase {
+                return Err(error.unwrap_or(Error::Disconnected));
             }
+            // A peer Close drops the receiver before the bounded reply flush.
+            {
+                let link = self.writer.link.borrow();
+                if link.writes.as_ref().is_some_and(|tx| !tx.is_closed()) {
+                    return Ok(link.state.generation);
+                }
+            }
+            let _ = self.writer.link.changed().await;
         }
     }
     /// Drain admitted frames in wire order, including any from a lost generation.
