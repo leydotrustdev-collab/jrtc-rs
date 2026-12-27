@@ -1,6 +1,6 @@
 # jrtc-rs
 
-A native Rust library for the ordinary Janus API. It encodes requests and decodes replies and notifications. It opens no sockets and starts no background tasks.
+A native Rust library for the ordinary Janus API. It encodes requests, decodes replies and notifications, and opens a WebSocket only when you start a connection. REST support covers message encoding and decoding.
 
 ## Message contracts
 
@@ -15,12 +15,26 @@ Build a `protocol::Request` with a transaction and a scoped `Operation`. Pass th
 
 The [frozen traces](docs/baseline/fixtures/v1) cover the [operation inventory](docs/baseline/operations.csv). The server-info projection permits an absent `ipv6` flag in these traces. Offer and answer are supported on send. Inbound descriptions also recognize provisional answer and rollback. Media descriptions and candidate lines are opaque.
 
+## WebSocket lifecycle
+
+Use `transport::ws::Config::new` with a trusted `wss://` endpoint. The client verifies the certificate chain and host using WebPKI roots. `with_root` replaces these roots with a private DER trust anchor. Cleartext `ws://` requires a literal loopback address. The client rejects URL credentials, queries, fragments, redirects, extensions and any subprotocol selection other than a single `janus-protocol`.
+
+1. Call `Connection::start` on a Tokio runtime with I/O and time enabled. One supervisor owns the reader and writer. `wait_open` returns the successful connection generation. Watch `state` or `changed` for loss. Intermediate states can coalesce.
+2. Pass that generation, an encoded WebSocket request and an absolute `tokio::time::Instant` to `writer().try_send`. Admission never waits for capacity. `Receipt::wait` confirms a local flush only. A deadline is checked at admission and again before I/O. Use your own timeout to stop waiting on an earlier blocked write. Dropping a receipt cannot guarantee cancellation.
+3. Drain `recv` promptly. Each frame carries validated, sensitive JSON and its original generation. Discard stale frames before routing, including those buffered before a reconnect. Malformed, binary or over-limit data and ingress overload terminate the connection. Inspect `state` for the reason and `monitor().snapshot()` for queue and worker counts.
+4. Await `shutdown` to close admission, interrupt I/O or backoff, discard queued input and join the supervisor. This closes the underlying stream without waiting for a peer close handshake. Dropping the owner aborts the task. Neither path establishes remote cleanup.
+
+Defaults cap input at 256 messages and 8 MiB of wire payload, and writes at 128 messages and 4 MiB including the current write. A single message, including fragments, is limited to 1 MiB. Separate limits apply to the HTTP upgrade (16 KiB) and control queue (eight commands). Counters exclude codec, TLS, kernel and caller-owned buffers.
+
+The default open deadline is 10 s across DNS, TCP, TLS and upgrade. Each write has at most 15 s. WebSocket pings start after 20 s with 20 s to receive the matching pong. These control frames are independent of Janus ping messages. Reconnects are disabled by default. A positive `reconnects` allows that many retries across the connection lifetime on loss or timeout with full jitter, starting at a 250 ms ceiling that doubles up to 5 s. A fresh generation never replays a request. The transport performs no transaction matching or session recovery.
+
 ## Build and verify
 
-Use rustup and PowerShell 7.2 or newer for the data checks. From the repository root, run the same checks as [CI](.github/workflows/ci.yml).
+Use rustup, a native toolchain for ring, and PowerShell 7.2 or newer. The transport tests use local TCP listeners and ephemeral certificates. From the repository root, run the same checks as [CI](.github/workflows/ci.yml).
 
 ```powershell
 rustup toolchain install 1.99.1 --profile minimal --component rustfmt,clippy --no-self-update
+cargo fetch --locked
 cargo build --locked --workspace
 cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-targets --all-features -- -D warnings

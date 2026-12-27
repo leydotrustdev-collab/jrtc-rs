@@ -6,33 +6,54 @@ if ($LASTEXITCODE) { throw 'Cargo metadata failed' }
 $graph = $metadata | ConvertFrom-Json
 $package = $graph.packages | Where-Object { $_.id -eq $graph.resolve.root }
 $lock = Get-FileHash -LiteralPath Cargo.lock -Algorithm SHA256
-if ($lock.Hash -ne '57981B9C1C0D89477EEDC51AE0A1CDCCD25B7AC29B0BBBDD1117BE334B75AE4A' -or
+$runtime = 'base64','fastrand','futures-util','http','httparse','ring','serde','serde_json','tokio','tokio-rustls','tokio-websockets','webpki-roots'
+$dev = 'rcgen','tokio','tokio-tungstenite'
+$normal = @($package.dependencies | Where-Object { $null -eq $_.kind })
+$tests = @($package.dependencies | Where-Object { $_.kind -eq 'dev' })
+if ($lock.Hash -ne 'E715FD3C4C88B68BBAEEEDAA0D6A607097B35BC8AA543AA619200849DB567B4B' -or
     $graph.workspace_members.Count -ne 1 -or $package.name -ne 'jrtc-rs' -or
-    (($package.dependencies.name | Sort-Object) -join ',') -cne 'serde,serde_json' -or
+    (Compare-Object -CaseSensitive $runtime $normal.name) -or
+    (Compare-Object -CaseSensitive $dev $tests.name) -or
+    $package.dependencies.Count -ne ($runtime.Count + $dev.Count) -or
+    ($package.dependencies | Where-Object { $_.req -notmatch '^=\d+\.\d+\.\d+$' }) -or
     $package.links -or
     $package.targets.kind -contains 'custom-build' -or $package.publish -isnot [array] -or
     $package.publish.Count -or $package.license -ne 'MIT') {
     throw 'Review required for a change to the dependency, licence or build boundary'
 }
 $external = @($graph.packages | Where-Object { $_.id -ne $package.id })
-if ($external.Count -ne 11) { throw 'Unexpected dependency count' }
+if ($external.Count -ne 104) { throw 'Unexpected dependency count' }
 foreach ($crate in $external) {
     $licence = switch ($crate.name) {
+        { $_ -in 'bytes','data-encoding','mio','nom','slab','synstructure','tokio','tokio-macros','tokio-tungstenite','tokio-util','tokio-websockets','zmij' } { 'MIT' }
+        { $_ -in 'autocfg','bit-vec','const-oid','fastrand','pin-project-lite','zeroize' } { 'Apache-2.0 OR MIT' }
+        { $_ -in 'asn1-rs-impl','minimal-lexical','rusticata-macros' } { 'MIT/Apache-2.0' }
+        { $_ -in 'rustls-webpki','untrusted' } { 'ISC' }
+        'ring' { 'Apache-2.0 AND ISC' }
+        'rustls' { 'Apache-2.0 OR ISC OR MIT' }
+        'webpki-roots' { 'CDLA-Permissive-2.0' }
+        'subtle' { 'BSD-3-Clause' }
+        'r-efi' { 'MIT OR Apache-2.0 OR LGPL-2.1-or-later' }
+        'wasi' { 'Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT' }
         'memchr' { 'Unlicense OR MIT' }
         'unicode-ident' { '(MIT OR Apache-2.0) AND Unicode-3.0' }
-        'zmij' { 'MIT' }
         default { 'MIT OR Apache-2.0' }
     }
+    $links = if ($crate.name -ceq 'ring') { 'ring_core_0_17_14_' } else { $null }
     if ($crate.source -cne 'registry+https://github.com/rust-lang/crates.io-index' -or
-        $crate.links -or $crate.license -cne $licence) {
+        $crate.links -cne $links -or $crate.license -cne $licence) {
         throw "Unexpected source, native linkage or licence for $($crate.name)"
     }
+}
+$tree = cargo tree --locked --offline --workspace --all-features --edges normal --prefix none
+if ($LASTEXITCODE -or ($tree -match '^(rcgen|tokio-tungstenite|tungstenite|log|tracing) ')) {
+    throw 'Review the runtime graph for test dependencies or payload logging'
 }
 $production = Get-ChildItem src -Recurse -File
 if ($production | Select-String -Pattern 'janus\.plugin\.|\b(broka|pyo3|python|kafka|redis|extern)\b') {
     throw 'Review production source for a plugin, broker or foreign runtime dependency'
 }
-'jrtc-rs, 2 direct dependencies, 11 locked crates, licences checked, no root build script or publication, source boundary scan clean'
+'jrtc-rs, 12 runtime and 3 dev dependency entries, 104 locked crates, licences and ring linkage checked, no root build script or publication, source boundary scan clean'
 
 $rows = Import-Csv -LiteralPath "$PSScriptRoot/operations.csv"
 foreach ($row in $rows) {

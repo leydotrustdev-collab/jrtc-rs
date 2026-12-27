@@ -1,4 +1,6 @@
-//! Transport contracts. No I/O, retry or transaction policy.
+//! Transport contracts and the ordinary WebSocket actor.
+
+pub mod ws;
 
 use crate::{
     auth::Credentials,

@@ -19,6 +19,7 @@ jobs:
         run: rustup toolchain install 1.99.1 --profile minimal --component rustfmt,clippy --no-self-update
       - name: Check the library and both feature selections
         run: |
+          cargo fetch --locked
           cargo build --locked --workspace
           cargo fmt --all -- --check
           cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
