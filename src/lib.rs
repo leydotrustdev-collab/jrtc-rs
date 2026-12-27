@@ -27,4 +27,5 @@ macro_rules! redacted {
 
 pub mod auth;
 pub mod protocol;
+pub mod transaction;
 pub mod transport;

@@ -28,6 +28,51 @@ Defaults cap input at 256 messages and 8 MiB of wire payload, and writes at 128 
 
 The default open deadline is 10 s across DNS, TCP, TLS and upgrade. Each write has at most 15 s. WebSocket pings start after 20 s with 20 s to receive the matching pong. These control frames are independent of Janus ping messages. Reconnects are disabled by default. A positive `reconnects` allows that many retries across the connection lifetime on loss or timeout with full jitter, starting at a 250 ms ceiling that doubles up to 5 s. A fresh generation never replays a request. The transport performs no transaction matching or session recovery.
 
+## Correlated WebSocket requests
+
+Use `transaction::Client::start(config, transaction::Limits::default())` for
+request matching. It owns one WebSocket supervisor. Use the raw
+`transport::ws::Connection` separately when you need every wire frame.
+
+1. Await `client.wait_open()` for a generation and clone `client.sender()` for
+   concurrent callers. Call `sender.submit(generation, operation, &credentials,
+   completion, deadline)` with an absolute Tokio deadline. Submission assigns
+   a fresh transaction, registers it and attempts nonblocking write admission.
+   The deadline includes encoding and is capped at 15 seconds.
+2. Await the returned `Pending::wait()` or call `cancel()`. Dropping either the
+   pending handle or its wait future removes the waiter. A deadline still
+   expires when the handle is never polled. The writer checks the ticket again
+   immediately before sending.
+3. Drain `client.recv()` for notifications. Correlation runs first, including
+   when a matched event also goes to this queue. Late events may appear here.
+   Check generation and resource ownership before acting. Queue overflow stops
+   the generation with `ws::Error::Overloaded` and requires resynchronization.
+4. Keep a sender through `client.shutdown()` to inspect `sender.unresolved()`.
+   Reconcile uncertain mutations externally before releasing each record with
+   `sender.reconciled(&transaction)`. This confirmation neither queries the
+   server nor sends another request.
+
+Use `Completion::Automatic` for ordinary operations other than messages.
+Keepalive and trickle finish with `Outcome::Acknowledged`. For a message,
+select `Admission` to wait only for ACK, `Synchronous(package)` to wait for
+plugin data in a success, or `Event { plugin, field }` to require a matching
+event. The optional field matches an exact top-level string in plugin data.
+Choose this rule only if it identifies the terminal event. An intermediate ACK
+never extends the deadline. An event can arrive first. The caller interprets
+the opaque result, including any plugin error. A matching Janus error returns
+`transaction::Error::Janus`.
+
+The default ceiling is 256 pending and unresolved entries combined and 8 MiB
+of pending encoded requests and match rules. Transport budgets are separate.
+Each generation is bound to this client and endpoint. A random client prefix
+and a checked sequence prevent transaction reuse across reconnects. The client
+does no automatic replay. A revoked queued ticket is unsent. After the writer
+claims it, cancellation, timeout or connection loss can leave an unknown
+outcome even if a flush has yet to finish. An unresolved mutation blocks
+overlapping mutations in the same session or handle scope across reconnects.
+Owner records contain identifiers and operation kinds only. They live in
+memory. Preserve outstanding repair obligations before replacing the client.
+
 ## Build and verify
 
 Use rustup, a native toolchain for ring, and PowerShell 7.2 or newer. The transport tests use local TCP listeners and ephemeral certificates. From the repository root, run the same checks as [CI](.github/workflows/ci.yml).

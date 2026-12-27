@@ -12,6 +12,7 @@ use metrics::{Permit, Side};
 
 use super::{Failure, Prepared, Route, TransportError};
 use crate::protocol::{self, MAX_BYTES};
+use crate::transaction::{Table, Ticket};
 use http::Uri;
 use std::{
     net::IpAddr,
@@ -222,18 +223,36 @@ impl Frame {
     }
 }
 
+pub(crate) enum WriteTarget {
+    Receipt(oneshot::Sender<Result<(), TransportError>>),
+    Transaction(Ticket),
+}
+
+impl WriteTarget {
+    fn claim(&self) -> bool {
+        match self {
+            Self::Receipt(tx) => !tx.is_closed(),
+            Self::Transaction(ticket) => ticket.claim(),
+        }
+    }
+}
+
 struct Write {
+    target: Option<WriteTarget>,
     payload: Box<str>,
     deadline: Instant,
-    receipt: Option<oneshot::Sender<Result<(), TransportError>>>,
     started: bool,
     _budget: Permit,
 }
 
 impl Write {
     fn finish(&mut self, result: Result<(), TransportError>) {
-        if let Some(receipt) = self.receipt.take() {
-            let _ = receipt.send(result);
+        match self.target.take() {
+            Some(WriteTarget::Transaction(ticket)) => ticket.finish(result),
+            Some(WriteTarget::Receipt(receipt)) => {
+                let _ = receipt.send(result);
+            }
+            None => {}
         }
     }
 }
@@ -282,6 +301,18 @@ impl Writer {
         message: Prepared<'static>,
         deadline: Instant,
     ) -> Result<Receipt, TransportError> {
+        let (ack, rx) = oneshot::channel();
+        self.enqueue(generation, message, deadline, WriteTarget::Receipt(ack))?;
+        Ok(Receipt(rx))
+    }
+
+    pub(crate) fn enqueue(
+        &self,
+        generation: u64,
+        message: Prepared<'static>,
+        deadline: Instant,
+        target: WriteTarget,
+    ) -> Result<(), TransportError> {
         use TransportError::Unsent;
         if deadline <= Instant::now() {
             return Err(Unsent(Failure::Timeout));
@@ -313,19 +344,17 @@ impl Writer {
             .monitor
             .reserve(Side::Outbound, size, self.limits)
             .ok_or(Unsent(Failure::Overloaded))?;
-        let (ack, rx) = oneshot::channel();
         tx.try_send(Write {
+            target: Some(target),
             payload: payload.into(),
             deadline,
-            receipt: Some(ack),
             started: false,
             _budget: budget,
         })
         .map_err(|e| match e {
             mpsc::error::TrySendError::Closed(_) => Unsent(Failure::Disconnected),
             mpsc::error::TrySendError::Full(_) => Unsent(Failure::Overloaded),
-        })?;
-        Ok(Receipt(rx))
+        })
     }
 }
 
@@ -341,6 +370,10 @@ redacted!(Connection);
 impl Connection {
     /// Start on a Tokio runtime with time and network drivers enabled.
     pub fn start(config: Config) -> Result<Self, Error> {
+        Self::with_table(config, None)
+    }
+
+    pub(crate) fn with_table(config: Config, table: Option<Arc<Table>>) -> Result<Self, Error> {
         config.validate()?;
         let runtime = tokio::runtime::Handle::try_current().map_err(|_| Error::Configuration)?;
         let (tx, link) = watch::channel(Link {
@@ -360,7 +393,7 @@ impl Connection {
             limits: config.outbound,
             max: config.max_message_bytes,
         };
-        let task = runtime.spawn(actor::run(config, tx, events, cancelled, monitor));
+        let task = runtime.spawn(actor::run(config, tx, events, cancelled, monitor, table));
         Ok(Self {
             writer,
             incoming,

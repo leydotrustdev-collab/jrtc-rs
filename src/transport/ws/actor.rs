@@ -4,6 +4,7 @@ use super::{
     handshake::{self, Stream},
 };
 use crate::protocol::{self, Response};
+use crate::transaction::Table;
 use futures_util::{
     SinkExt, StreamExt,
     stream::{SplitSink, SplitStream},
@@ -23,12 +24,20 @@ pub(super) async fn run(
     events: Events,
     mut cancelled: oneshot::Receiver<()>,
     monitor: Monitor,
+    table: Option<std::sync::Arc<Table>>,
 ) {
     let _task = monitor.task();
+    let deadlines = async {
+        match table.as_deref() {
+            Some(t) => t.deadlines().await,
+            None => std::future::pending().await,
+        }
+    };
     let reason = tokio::select! {
         biased;
         _ = &mut cancelled => None,
-        error = supervise(&config, &link, &events, &monitor) => Some(error),
+        _ = deadlines => unreachable!(),
+        error = supervise(&config, &link, &events, &monitor, table.as_deref()) => Some(error),
     };
     // The select drops all I/O futures and queued writes before publishing stop.
     let generation = link.borrow().state.generation;
@@ -53,6 +62,7 @@ async fn supervise(
     link: &watch::Sender<Link>,
     events: &Events,
     monitor: &Monitor,
+    table: Option<&Table>,
 ) -> Error {
     let mut generation = 0;
     let mut retries = 0;
@@ -68,6 +78,7 @@ async fn supervise(
                 let (mut sink, stream) = socket.split();
                 let mut in_flight = None;
                 let workers = monitor.workers();
+                let active = table.map(|t| t.open(generation));
                 link.send_replace(Link {
                     state: State {
                         generation,
@@ -76,10 +87,11 @@ async fn supervise(
                     writes: Some(tx),
                 });
                 let result = tokio::select! {
-                    result = read(stream, generation, events, control, config, monitor) => result,
+                    result = read(stream, generation, events, control, config, monitor, table) => result,
                     e = write(&mut sink, rx, commands, config.write_timeout, &mut in_flight) => Err(e),
                 };
                 drop(workers);
+                drop(active);
                 match result {
                     Err(error) => error,
                     Ok(()) => {
@@ -141,6 +153,7 @@ async fn read(
     control: mpsc::Sender<Control>,
     config: &Config,
     monitor: &Monitor,
+    table: Option<&Table>,
 ) -> Result<(), Error> {
     let mut expected = None;
     let mut due = Instant::now() + config.ping_interval;
@@ -188,10 +201,24 @@ async fn read(
             }
         } else if msg.is_text() {
             let bytes = &msg.as_payload()[..];
-            let Some(permit) = monitor.reserve(Side::Inbound, bytes.len(), config.inbound) else {
-                return Err(Error::Overloaded);
+            let reserve = || {
+                monitor
+                    .reserve(Side::Inbound, bytes.len(), config.inbound)
+                    .ok_or(Error::Overloaded)
             };
-            Response::decode(bytes).map_err(Error::Protocol)?;
+            let permit = if let Some(t) = table {
+                // Resolve even when the event subscriber has filled its queue.
+                let response = Response::decode(bytes).map_err(Error::Protocol)?;
+                if !t.route(generation, response) {
+                    tokio::task::yield_now().await;
+                    continue;
+                }
+                reserve()?
+            } else {
+                let permit = reserve()?;
+                Response::decode(bytes).map_err(Error::Protocol)?;
+                permit
+            };
             // Retain only the exact wire allocation, not a parsed tree or a slice
             // of a larger receive buffer. Never wait for a consumer on this path.
             let frame = Frame {
@@ -237,7 +264,7 @@ async fn write(
                 let now = Instant::now();
                 if w.deadline <= now {
                     w.finish(Err(TransportError::Unsent(Failure::Timeout)));
-                } else if w.receipt.as_ref().is_some_and(|r| !r.is_closed()) {
+                } else if w.target.as_ref().is_some_and(|target| target.claim()) {
                     let deadline = w.deadline.min(now + budget);
                     *in_flight = Some(deadline);
                     let payload = String::from(std::mem::take(&mut w.payload));
