@@ -15,7 +15,10 @@ use crate::{
     transport::{Failure, Transport, TransportError, ws},
 };
 use policy::Scope;
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 use tokio::{sync::oneshot, time::Instant};
 
 /// Pending requests per connection. Both limits must be in 1..=their defaults.
@@ -129,11 +132,27 @@ pub struct Snapshot {
 
 type ResultSlot = Result<Outcome, Error>;
 
+// Publish the decision before releasing the table lock. A racing cancel can
+// then take the winner even if the one-shot wake has not been delivered yet.
+#[derive(Clone, Default)]
+struct Decision(Arc<Mutex<Option<ResultSlot>>>);
+
+impl Decision {
+    fn publish(&self, result: ResultSlot) {
+        *self.0.lock().unwrap() = Some(result);
+    }
+
+    fn take(&self) -> ResultSlot {
+        self.0.lock().unwrap().take().unwrap_or_else(lost)
+    }
+}
+
 /// Single-use, cancellation-safe interest in a registered transaction.
 pub struct Pending {
     table: Arc<Table>,
     id: Transaction,
-    receiver: oneshot::Receiver<ResultSlot>,
+    decision: Decision,
+    receiver: oneshot::Receiver<()>,
 }
 redacted!(Pending);
 
@@ -148,13 +167,14 @@ impl Pending {
     }
     /// Wait for the one terminal outcome. Cancelling the future revokes interest.
     pub async fn wait(mut self) -> ResultSlot {
-        (&mut self.receiver).await.unwrap_or_else(|_| lost())
+        let _ = (&mut self.receiver).await;
+        self.decision.take()
     }
     /// Revoke a queued write, or report uncertainty after handoff.
     /// If the response already won the race, return that result instead.
-    pub fn cancel(mut self) -> ResultSlot {
+    pub fn cancel(self) -> ResultSlot {
         self.table.cancel(&self.id);
-        self.receiver.try_recv().unwrap_or_else(|_| lost())
+        self.decision.take()
     }
 }
 
@@ -205,11 +225,13 @@ impl Sender {
             .map_err(|e| unsent(Failure::Protocol(e)))?;
         let bytes = cost + wire.body().expect("encoded WebSocket request").len();
         let (reply, receiver) = oneshot::channel();
+        let decision = Decision::default();
         let entry = table::Entry {
             scope,
             policy,
             bytes,
             deadline,
+            decision: decision.clone(),
             reply,
             stage: Stage::Queued,
         };
@@ -227,6 +249,7 @@ impl Sender {
         Ok(Pending {
             table: self.table.clone(),
             id,
+            decision,
             receiver,
         })
     }

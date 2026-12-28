@@ -19,6 +19,9 @@ use tokio_tungstenite::{
     },
 };
 
+#[path = "wake.rs"]
+mod wake;
+
 type Peer = WebSocketStream<TcpStream>;
 const WAIT: Duration = Duration::from_secs(8);
 const PACKAGE: &str = "example.invalid.fixture";

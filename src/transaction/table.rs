@@ -1,8 +1,8 @@
 //! All transitions are serialized in one short critical section. No network
-//! poll, encoding, user matcher or async wait runs with the book locked.
+//! poll, encoding, user matcher, async wait or waiter wake runs with the book locked.
 
 use super::{
-    Completion, Error, Limits, Repair, ResultSlot, Snapshot, Stage,
+    Completion, Decision, Error, Limits, Repair, ResultSlot, Snapshot, Stage,
     policy::{Action, Scope},
     unsent,
 };
@@ -25,7 +25,18 @@ pub(super) struct Entry {
     pub deadline: Instant,
     pub bytes: usize,
     pub stage: Stage,
-    pub reply: oneshot::Sender<ResultSlot>,
+    pub decision: Decision,
+    pub reply: oneshot::Sender<()>,
+}
+
+#[derive(Default)]
+struct Notifications(Vec<oneshot::Sender<()>>);
+
+impl Notifications {
+    fn resolve(&mut self, entry: Entry, result: ResultSlot) {
+        entry.decision.publish(result);
+        self.0.push(entry.reply);
+    }
 }
 
 #[derive(Default)]
@@ -54,7 +65,7 @@ impl Book {
         Some(e)
     }
 
-    fn fail(&mut self, id: &Transaction, reason: Failure) {
+    fn fail(&mut self, id: &Transaction, reason: Failure, ready: &mut Notifications) {
         let Some(e) = self.take(id) else { return };
         let error = if e.stage == Stage::Queued {
             TransportError::Unsent(reason)
@@ -66,18 +77,18 @@ impl Book {
             }
             TransportError::UnknownOutcome(reason)
         };
-        let _ = e.reply.send(Err(error.into()));
+        ready.resolve(e, Err(error.into()));
     }
 
-    fn close(&mut self, reason: Failure) {
+    fn close(&mut self, reason: Failure, ready: &mut Notifications) {
         let ids: Vec<_> = self.entries.keys().cloned().collect();
         for id in ids {
-            self.fail(&id, reason);
+            self.fail(&id, reason, ready);
         }
         self.active = None;
     }
 
-    fn expire(&mut self, now: Instant) -> Option<Instant> {
+    fn expire(&mut self, now: Instant, ready: &mut Notifications) -> Option<Instant> {
         let mut due = Vec::new();
         let mut earliest = None;
         for (id, e) in &self.entries {
@@ -88,7 +99,7 @@ impl Book {
             }
         }
         for id in due {
-            self.fail(&id, Failure::Timeout);
+            self.fail(&id, Failure::Timeout, ready);
         }
         earliest
     }
@@ -131,6 +142,20 @@ impl Table {
         self.book.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    // A one-shot send can immediately run a waiter that re-enters the table.
+    // Commit the whole batch first, including on early returns from change.
+    fn update<T>(&self, change: impl FnOnce(&mut Book, &mut Notifications) -> T) -> T {
+        let mut ready = Notifications::default();
+        let result = {
+            let mut book = self.lock();
+            change(&mut book, &mut ready)
+        };
+        for reply in ready.0 {
+            let _ = reply.send(());
+        }
+        result
+    }
+
     pub(crate) fn open(&self, generation: u64) -> Generation<'_> {
         let mut b = self.lock();
         if !b.stopped {
@@ -140,9 +165,10 @@ impl Table {
     }
 
     pub(super) fn stop(&self) {
-        let mut b = self.lock();
-        b.stopped = true;
-        b.close(Failure::Cancelled);
+        self.update(|b, ready| {
+            b.stopped = true;
+            b.close(Failure::Cancelled, ready);
+        });
     }
 
     pub(super) fn allocate(&self, generation: u64) -> Result<Transaction, Error> {
@@ -165,39 +191,41 @@ impl Table {
         id: &Transaction,
         entry: Entry,
     ) -> Result<(), Error> {
-        let mut b = self.lock();
-        b.check_generation(generation)?;
-        let now = Instant::now();
-        b.expire(now);
-        if entry.deadline <= now {
-            return Err(unsent(Failure::Timeout));
-        }
-        if b.fenced(entry.scope) {
-            return Err(Error::Fenced);
-        }
-        // Reserve space for every possible uncertain outcome. Repairs contain
-        // no rule, request body, credentials or caller-supplied strings.
-        if b.stats.pending + b.stats.repairs >= self.limits.items
-            || entry.bytes > self.limits.bytes - b.stats.bytes
-        {
-            return Err(unsent(Failure::Overloaded));
-        }
-        let stats = &mut b.stats;
-        stats.pending += 1;
-        stats.bytes += entry.bytes;
-        stats.peak_pending = stats.peak_pending.max(stats.pending);
-        stats.peak_bytes = stats.peak_bytes.max(stats.bytes);
-        b.entries.insert(id.clone(), entry);
-        drop(b);
+        self.update(|b, ready| {
+            b.check_generation(generation)?;
+            let now = Instant::now();
+            b.expire(now, ready);
+            if entry.deadline <= now {
+                return Err(unsent(Failure::Timeout));
+            }
+            if b.fenced(entry.scope) {
+                return Err(Error::Fenced);
+            }
+            // Reserve space for every possible uncertain outcome. Repairs contain
+            // no rule, request body, credentials or caller-supplied strings.
+            if b.stats.pending + b.stats.repairs >= self.limits.items
+                || entry.bytes > self.limits.bytes - b.stats.bytes
+            {
+                return Err(unsent(Failure::Overloaded));
+            }
+            let stats = &mut b.stats;
+            stats.pending += 1;
+            stats.bytes += entry.bytes;
+            stats.peak_pending = stats.peak_pending.max(stats.pending);
+            stats.peak_bytes = stats.peak_bytes.max(stats.bytes);
+            b.entries.insert(id.clone(), entry);
+            Ok(())
+        })?;
         self.changed.notify_one();
         Ok(())
     }
 
     pub(super) fn cancel(&self, id: &Transaction) {
-        self.lock().fail(id, Failure::Cancelled);
+        self.update(|b, ready| b.fail(id, Failure::Cancelled, ready));
     }
     pub(super) fn reject(&self, id: &Transaction) {
-        self.lock().take(id);
+        let removed = self.lock().take(id);
+        drop(removed);
     }
     pub(super) fn stage(&self, id: &Transaction) -> Option<Stage> {
         self.lock().entries.get(id).map(|e| e.stage)
@@ -228,7 +256,7 @@ impl Table {
     // One timer in the supervisor, including when nobody polls a Pending.
     pub(crate) async fn deadlines(&self) {
         loop {
-            let next = self.lock().expire(Instant::now());
+            let next = self.update(|b, ready| b.expire(Instant::now(), ready));
             if let Some(d) = next {
                 tokio::select! { _=sleep_until(d)=>{}, _=self.changed.notified()=>{} }
             } else {
@@ -248,43 +276,44 @@ impl Table {
                 | Reply::Error(_)
                 | Reply::ServerInfo(_)
         );
-        let mut b = self.lock();
-        if b.active != Some(generation) {
-            return false;
-        }
-        let Some(id) = response.transaction() else {
-            return notify;
-        };
-        let Some(entry) = b.entries.get(id) else {
-            b.stats.ignored += 1;
-            return notify;
-        };
-        if entry.deadline <= Instant::now() {
-            b.fail(id, Failure::Timeout);
-            b.stats.ignored += 1;
-            return notify;
-        }
-        let action = if entry.stage == Stage::Queued {
-            Action::Ignore
-        } else {
-            entry.scope.classify(&entry.policy, &response)
-        };
-        match action {
-            Action::Ignore => b.stats.ignored += 1,
-            Action::Progress if entry.stage == Stage::Acknowledged => b.stats.ignored += 1,
-            Action::Progress => b.entries.get_mut(id).unwrap().stage = Stage::Acknowledged,
-            Action::Admit | Action::Complete | Action::Reject => {
-                let entry = b.take(id).expect("matched pending entry");
-                let reply = Box::new(response);
-                let outcome = match action {
-                    Action::Admit => Ok(Outcome::Acknowledged(reply)),
-                    Action::Complete => Ok(Outcome::Completed(reply)),
-                    _ => Err(Error::Janus(reply)),
-                };
-                let _ = entry.reply.send(outcome);
+        self.update(|b, ready| {
+            if b.active != Some(generation) {
+                return false;
             }
-        }
-        notify
+            let Some(id) = response.transaction() else {
+                return notify;
+            };
+            let Some(entry) = b.entries.get(id) else {
+                b.stats.ignored += 1;
+                return notify;
+            };
+            if entry.deadline <= Instant::now() {
+                b.fail(id, Failure::Timeout, ready);
+                b.stats.ignored += 1;
+                return notify;
+            }
+            let action = if entry.stage == Stage::Queued {
+                Action::Ignore
+            } else {
+                entry.scope.classify(&entry.policy, &response)
+            };
+            match action {
+                Action::Ignore => b.stats.ignored += 1,
+                Action::Progress if entry.stage == Stage::Acknowledged => b.stats.ignored += 1,
+                Action::Progress => b.entries.get_mut(id).unwrap().stage = Stage::Acknowledged,
+                Action::Admit | Action::Complete | Action::Reject => {
+                    let entry = b.take(id).expect("matched pending entry");
+                    let reply = Box::new(response);
+                    let outcome = match action {
+                        Action::Admit => Ok(Outcome::Acknowledged(reply)),
+                        Action::Complete => Ok(Outcome::Completed(reply)),
+                        _ => Err(Error::Janus(reply)),
+                    };
+                    ready.resolve(entry, outcome);
+                }
+            }
+            notify
+        })
     }
 }
 
@@ -293,7 +322,8 @@ impl Table {
 pub(crate) struct Generation<'a>(&'a Table);
 impl Drop for Generation<'_> {
     fn drop(&mut self) {
-        self.0.lock().close(Failure::Disconnected);
+        self.0
+            .update(|b, ready| b.close(Failure::Disconnected, ready));
     }
 }
 
@@ -312,32 +342,32 @@ impl Ticket {
 
     // The one point at which local cancellation stops proving non-delivery.
     pub(crate) fn claim(&self) -> bool {
-        let mut b = self.table.lock();
-        b.expire(Instant::now());
-        let Some(entry) = b.entries.get(&self.id) else {
-            return false;
-        };
-        if entry.deadline <= Instant::now() {
-            b.fail(&self.id, Failure::Timeout);
-            return false;
-        }
-        if entry.stage != Stage::Queued {
-            return false;
-        }
-        // A different write can become uncertain while this one is queued.
-        if b.fenced(entry.scope) {
-            let revoked = b.take(&self.id).expect("queued ticket");
-            let _ = revoked.reply.send(Err(Error::Fenced));
-            return false;
-        }
-        b.entries.get_mut(&self.id).unwrap().stage = Stage::Writing;
-        b.stats.grants += 1;
-        true
+        self.table.update(|b, ready| {
+            b.expire(Instant::now(), ready);
+            let Some(entry) = b.entries.get(&self.id) else {
+                return false;
+            };
+            if entry.deadline <= Instant::now() {
+                b.fail(&self.id, Failure::Timeout, ready);
+                return false;
+            }
+            if entry.stage != Stage::Queued {
+                return false;
+            }
+            // A different write can become uncertain while this one is queued.
+            if b.fenced(entry.scope) {
+                let revoked = b.take(&self.id).expect("queued ticket");
+                ready.resolve(revoked, Err(Error::Fenced));
+                return false;
+            }
+            b.entries.get_mut(&self.id).unwrap().stage = Stage::Writing;
+            b.stats.grants += 1;
+            true
+        })
     }
 
     pub(crate) fn finish(&self, result: Result<(), TransportError>) {
-        let mut b = self.table.lock();
-        match result {
+        self.table.update(|b, ready| match result {
             Ok(()) => {
                 if let Some(entry) = b.entries.get_mut(&self.id)
                     && entry.stage == Stage::Writing
@@ -346,8 +376,8 @@ impl Ticket {
                 }
             }
             Err(TransportError::Unsent(f) | TransportError::UnknownOutcome(f)) => {
-                b.fail(&self.id, f)
+                b.fail(&self.id, f, ready)
             }
-        }
+        });
     }
 }
