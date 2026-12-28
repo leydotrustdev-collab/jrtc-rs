@@ -1,5 +1,6 @@
-//! Transport contracts and the ordinary WebSocket actor.
+//! Ordinary WebSocket and HTTP transports.
 
+pub mod http;
 pub mod ws;
 
 use crate::{

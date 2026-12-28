@@ -1,4 +1,4 @@
-//! Generation-bound ordinary Janus requests on a supervised WebSocket.
+//! Generation-bound ordinary Janus transactions.
 //!
 //! A [Client] owns the connection. Clone its [Sender] to issue concurrent requests.
 //! Each [Pending] has one terminal result. Dropping it cancels local interest,
@@ -7,12 +7,12 @@
 mod policy;
 mod table;
 pub use policy::{Completion, Kind};
-pub(crate) use table::{Table, Ticket};
+pub(crate) use table::{Direct, Table, Ticket};
 
 use crate::{
     auth::Credentials,
     protocol::{HandleId, MAX_BYTES, Operation, Request, Response, SessionId, Transaction},
-    transport::{Failure, Transport, TransportError, ws},
+    transport::{Failure, Prepared, Transport, TransportError, ws},
 };
 use policy::Scope;
 use std::{
@@ -153,6 +153,7 @@ pub struct Pending {
     id: Transaction,
     decision: Decision,
     receiver: oneshot::Receiver<()>,
+    abort: Option<oneshot::Sender<()>>,
 }
 redacted!(Pending);
 
@@ -172,9 +173,23 @@ impl Pending {
     }
     /// Revoke a queued write, or report uncertainty after handoff.
     /// If the response already won the race, return that result instead.
-    pub fn cancel(self) -> ResultSlot {
-        self.table.cancel(&self.id);
+    pub fn cancel(mut self) -> ResultSlot {
+        self.revoke();
         self.decision.take()
+    }
+
+    pub(crate) fn cancellation(&mut self) -> oneshot::Receiver<()> {
+        let (tx, rx) = oneshot::channel();
+        self.abort = Some(tx);
+        rx
+    }
+
+    fn revoke(&mut self) {
+        if self.table.cancel(&self.id)
+            && let Some(abort) = self.abort.take()
+        {
+            let _ = abort.send(());
+        }
     }
 }
 
@@ -184,7 +199,7 @@ fn lost() -> ResultSlot {
 
 impl Drop for Pending {
     fn drop(&mut self) {
-        self.table.cancel(&self.id);
+        self.revoke();
     }
 }
 
@@ -205,9 +220,41 @@ impl Sender {
         generation: u64,
         operation: Operation,
         auth: &Credentials<'_>,
-        mut policy: Completion,
+        policy: Completion,
         deadline: Instant,
     ) -> Result<Pending, Error> {
+        let (pending, wire, ticket, deadline) = self.table.prepare(
+            generation,
+            operation,
+            auth,
+            policy,
+            deadline,
+            Transport::WebSocket,
+        )?;
+        if let Err(e) = self.writer.enqueue(
+            generation,
+            wire,
+            deadline,
+            ws::WriteTarget::Transaction(ticket),
+        ) {
+            self.table.reject(&pending.id);
+            return Err(e.into());
+        }
+        Ok(pending)
+    }
+}
+
+impl Table {
+    // Register before handing the prepared bytes to either transport.
+    pub(crate) fn prepare(
+        self: &Arc<Self>,
+        generation: u64,
+        operation: Operation,
+        auth: &Credentials<'_>,
+        mut policy: Completion,
+        deadline: Instant,
+        transport: Transport,
+    ) -> Result<(Pending, Prepared<'static>, Ticket, Instant), Error> {
         let now = Instant::now();
         if deadline <= now {
             return Err(unsent(Failure::Timeout));
@@ -215,15 +262,15 @@ impl Sender {
         let deadline = deadline.min(now + Duration::from_secs(15));
         let scope = Scope::of(&operation);
         let cost = scope.check(&mut policy)?;
-        let id = self.table.allocate(generation)?;
+        let id = self.allocate(generation)?;
         let request = Request {
             transaction: id.clone(),
             operation,
         };
         let wire = request
-            .encode(Transport::WebSocket, auth)
+            .encode(transport, auth)
             .map_err(|e| unsent(Failure::Protocol(e)))?;
-        let bytes = cost + wire.body().expect("encoded WebSocket request").len();
+        let bytes = cost + wire.body().map_or(0, <[u8]>::len);
         let (reply, receiver) = oneshot::channel();
         let decision = Decision::default();
         let entry = table::Entry {
@@ -235,25 +282,20 @@ impl Sender {
             reply,
             stage: Stage::Queued,
         };
-        self.table.register(generation, &id, entry)?;
-        let ticket = Ticket::new(&self.table, &id);
-        if let Err(e) = self.writer.enqueue(
-            generation,
-            wire,
-            deadline,
-            ws::WriteTarget::Transaction(ticket),
-        ) {
-            self.table.reject(&id);
-            return Err(e.into());
-        }
-        Ok(Pending {
-            table: self.table.clone(),
+        self.register(generation, &id, entry)?;
+        let ticket = Ticket::new(self, &id);
+        let pending = Pending {
+            table: self.clone(),
             id,
             decision,
             receiver,
-        })
+            abort: None,
+        };
+        Ok((pending, wire, ticket, deadline))
     }
+}
 
+impl Sender {
     /// Observe counts even after connection shutdown.
     pub fn snapshot(&self) -> Snapshot {
         self.table.snapshot()

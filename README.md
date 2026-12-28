@@ -1,6 +1,6 @@
 # jrtc-rs
 
-A native Rust library for the ordinary Janus API. It encodes requests, decodes replies and notifications, and opens a WebSocket only when you start a connection. REST support covers message encoding and decoding.
+A native Rust library for the ordinary Janus API. It encodes requests, decodes replies and notifications, and supports supervised WebSocket and REST transports. Networking starts only when explicitly requested.
 
 ## Message contracts
 
@@ -72,6 +72,44 @@ outcome even if a flush has yet to finish. An unresolved mutation blocks
 overlapping mutations in the same session or handle scope across reconnects.
 Owner records contain identifiers and operation kinds only. They live in
 memory. Preserve outstanding repair obligations before replacing the client.
+
+## HTTP transport and long polling
+
+**Qualification is local only.** The [HTTP fixtures](tests/http) exercise the
+client against isolated peers. Live HTTP checks are required at JR-10.
+No feature selection establishes live Janus interoperability or parity.
+
+1. Build `transport::http::Config::new` with the ordinary endpoint, including
+   its base path. Use verified HTTPS. Cleartext requires a literal loopback
+   address. The client refuses redirects and URL credentials. Each exchange
+   uses a fresh HTTP/1.1 connection without proxy discovery or automatic retry.
+2. Start `transport::http::Client::start(config)` inside Tokio. Use one client
+   per endpoint and security principal. Call `set_credentials` before admission
+   and to rotate credentials for future commands and GET renewals. Combined
+   credentials are limited to 1,024 UTF-8 bytes. Protect proxy and access logs.
+   Authenticated polls put percent-encoded credentials in the query.
+3. Call `submit(operation, completion, deadline)` and await the returned
+   `transaction::Pending`. Use the same completion rules as for WebSockets.
+   The client starts one poll per successful create or explicitly enabled
+   claim. Never run another poller for that session. Only active sessions can
+   receive scoped requests. Destroy, session expiry and matched missing-session
+   errors retire the ID. Reuse requires a fresh client after shutdown.
+4. Drain `recv()` for notifications in delivery order. A correlated event can
+   complete a request before the POST returns. Its late ACK cannot replace that
+   result. A poll gap or queue overflow stops the generation, including sibling
+   sessions. Check `stopped()` and reconcile externally before replacement.
+5. Await `shutdown()` to join all I/O. Inspect `unresolved()` and confirm
+   authoritative reconciliation with `reconciled()`. A dropped waiter after
+   write handoff cannot prove the remote operation was cancelled.
+
+One supervisor owns up to eight concurrent commands and 32 session IDs over
+its lifetime, including retired IDs. Commands have a 15-second absolute ceiling
+independent of the 35-second maximum per poll. Each GET requests up to 16
+events. Bodies are capped at 1 MiB while streaming. Pending requests and
+repairs share 256 slots. Pending data and queued notifications each have an
+8 MiB wire budget, with at most 256 notifications. Socket buffers, parsed
+objects and caller-owned results need additional memory. There is no automatic
+recovery, media negotiation or background session keepalive service.
 
 ## Build and verify
 

@@ -352,6 +352,10 @@ impl PollReply {
         &self.items
     }
 
+    pub(crate) fn into_items(self) -> Vec<Response> {
+        self.items
+    }
+
     /// Preserve the object versus array distinction, including a singleton array.
     pub fn encode(&self) -> Result<Wire> {
         if self.array {

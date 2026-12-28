@@ -7,7 +7,7 @@ use super::{
     unsent,
 };
 use crate::{
-    protocol::{Reply, Response, Transaction},
+    protocol::{self, Reply, Response, SessionId, Transaction},
     transport::{Failure, TransportError, ws},
 };
 use std::{
@@ -120,7 +120,7 @@ pub(crate) struct Table {
 }
 
 impl Table {
-    pub(super) fn new(limits: Limits) -> Result<Arc<Self>, ws::Error> {
+    pub(crate) fn new(limits: Limits) -> Result<Arc<Self>, ws::Error> {
         use ring::rand::{SecureRandom, SystemRandom};
         let max = Limits::default();
         if !(1..=max.items).contains(&limits.items) || !(1..=max.bytes).contains(&limits.bytes) {
@@ -157,17 +157,39 @@ impl Table {
     }
 
     pub(crate) fn open(&self, generation: u64) -> Generation<'_> {
+        self.activate(generation);
+        Generation(self)
+    }
+
+    pub(crate) fn activate(&self, generation: u64) {
         let mut b = self.lock();
         if !b.stopped {
             b.active = Some(generation);
         }
-        Generation(self)
     }
 
-    pub(super) fn stop(&self) {
+    pub(crate) fn stop(&self) {
         self.update(|b, ready| {
             b.stopped = true;
             b.close(Failure::Cancelled, ready);
+        });
+    }
+
+    pub(crate) fn disconnect(&self) {
+        self.update(|b, ready| b.close(Failure::Disconnected, ready));
+    }
+
+    pub(crate) fn retire(&self, session: SessionId) {
+        self.update(|b, ready| {
+            let ids: Vec<_> = b
+                .entries
+                .iter()
+                .filter(|(_, e)| e.scope.session == Some(session))
+                .map(|(id, _)| id.clone())
+                .collect();
+            for id in ids {
+                b.fail(&id, Failure::Disconnected, ready);
+            }
         });
     }
 
@@ -220,8 +242,15 @@ impl Table {
         Ok(())
     }
 
-    pub(super) fn cancel(&self, id: &Transaction) {
-        self.update(|b, ready| b.fail(id, Failure::Cancelled, ready));
+    pub(super) fn cancel(&self, id: &Transaction) -> bool {
+        self.fail(id, Failure::Cancelled)
+    }
+
+    fn fail(&self, id: &Transaction, reason: Failure) -> bool {
+        self.update(|b, ready| {
+            b.fail(id, reason, ready);
+            !ready.0.is_empty()
+        })
     }
     pub(super) fn reject(&self, id: &Transaction) {
         let removed = self.lock().take(id);
@@ -230,10 +259,10 @@ impl Table {
     pub(super) fn stage(&self, id: &Transaction) -> Option<Stage> {
         self.lock().entries.get(id).map(|e| e.stage)
     }
-    pub(super) fn snapshot(&self) -> Snapshot {
+    pub(crate) fn snapshot(&self) -> Snapshot {
         self.lock().stats
     }
-    pub(super) fn repairs(&self) -> Vec<Repair> {
+    pub(crate) fn repairs(&self) -> Vec<Repair> {
         self.lock()
             .repairs
             .iter()
@@ -246,7 +275,7 @@ impl Table {
             })
             .collect()
     }
-    pub(super) fn reconciled(&self, id: &Transaction) -> bool {
+    pub(crate) fn reconciled(&self, id: &Transaction) -> bool {
         let mut b = self.lock();
         let removed = b.repairs.remove(id).is_some();
         b.stats.repairs = b.repairs.len();
@@ -267,7 +296,16 @@ impl Table {
 
     // True means also offer this notification to the existing bounded queue.
     pub(crate) fn route(&self, generation: u64, response: Response) -> bool {
-        use super::Outcome;
+        self.deliver(generation, Source::WebSocket, response).notify
+    }
+
+    pub(crate) fn poll(&self, generation: u64, session: SessionId, response: Response) -> bool {
+        self.deliver(generation, Source::Poll(session), response)
+            .notify
+    }
+
+    fn deliver(&self, generation: u64, source: Source<'_>, response: Response) -> Delivery {
+        use super::{Kind, Outcome};
         let notify = !matches!(
             response.reply(),
             Reply::Ack
@@ -276,32 +314,65 @@ impl Table {
                 | Reply::Error(_)
                 | Reply::ServerInfo(_)
         );
+        let mut result = Delivery {
+            notify,
+            direct: Direct::Other,
+        };
         self.update(|b, ready| {
             if b.active != Some(generation) {
-                return false;
+                result.notify = false;
+                return;
             }
-            let Some(id) = response.transaction() else {
-                return notify;
+            let id = match source {
+                Source::Direct(id) => id,
+                _ => match response.transaction() {
+                    Some(id) => id,
+                    None => return,
+                },
             };
             let Some(entry) = b.entries.get(id) else {
                 b.stats.ignored += 1;
-                return notify;
+                return;
             };
+            // A GET cannot answer a POST on another session, even if a
+            // correlated error omits session_id. Direct replies own one slot.
+            if let Source::Poll(session) = source
+                && (entry.scope.session != Some(session)
+                    || !matches!(response.reply(), Reply::Event { .. } | Reply::Error(_)))
+            {
+                b.stats.ignored += 1;
+                return;
+            }
             if entry.deadline <= Instant::now() {
                 b.fail(id, Failure::Timeout, ready);
                 b.stats.ignored += 1;
-                return notify;
+                return;
             }
-            let action = if entry.stage == Stage::Queued {
+            let direct = matches!(source, Source::Direct(_));
+            let action = if entry.stage == Stage::Queued
+                || (direct && entry.scope.kind != Kind::Info && response.transaction() != Some(id))
+            {
                 Action::Ignore
             } else {
                 entry.scope.classify(&entry.policy, &response)
             };
             match action {
+                Action::Ignore if direct => b.fail(
+                    id,
+                    Failure::Protocol(protocol::Error::InvalidMessage),
+                    ready,
+                ),
                 Action::Ignore => b.stats.ignored += 1,
                 Action::Progress if entry.stage == Stage::Acknowledged => b.stats.ignored += 1,
                 Action::Progress => b.entries.get_mut(id).unwrap().stage = Stage::Acknowledged,
                 Action::Admit | Action::Complete | Action::Reject => {
+                    result.direct = match (&action, response.reply(), entry.scope.session) {
+                        (Action::Complete, _, _) => Direct::Completed,
+                        (Action::Reject, Reply::Error(e), Some(s)) if e.code == 458 => {
+                            Direct::Missing(s)
+                        }
+                        _ => Direct::Other,
+                    };
                     let entry = b.take(id).expect("matched pending entry");
                     let reply = Box::new(response);
                     let outcome = match action {
@@ -312,9 +383,26 @@ impl Table {
                     ready.resolve(entry, outcome);
                 }
             }
-            notify
-        })
+        });
+        result
     }
+}
+
+enum Source<'a> {
+    WebSocket,
+    Direct(&'a Transaction),
+    Poll(SessionId),
+}
+
+struct Delivery {
+    notify: bool,
+    direct: Direct,
+}
+
+pub(crate) enum Direct {
+    Completed,
+    Missing(SessionId),
+    Other,
 }
 
 // The transport drops this guard before the Close exchange or retry delay,
@@ -322,8 +410,7 @@ impl Table {
 pub(crate) struct Generation<'a>(&'a Table);
 impl Drop for Generation<'_> {
     fn drop(&mut self) {
-        self.0
-            .update(|b, ready| b.close(Failure::Disconnected, ready));
+        self.0.disconnect();
     }
 }
 
@@ -333,6 +420,17 @@ pub(crate) struct Ticket {
 }
 
 impl Ticket {
+    // A late direct response cannot activate a poller after cancellation.
+    pub(crate) fn direct(&self, generation: u64, response: Response) -> Direct {
+        self.table
+            .deliver(generation, Source::Direct(&self.id), response)
+            .direct
+    }
+
+    pub(crate) fn fail(&self, reason: Failure) -> bool {
+        self.table.fail(&self.id, reason)
+    }
+
     pub(super) fn new(table: &Arc<Table>, id: &Transaction) -> Self {
         Self {
             table: table.clone(),

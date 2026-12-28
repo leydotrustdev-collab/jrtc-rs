@@ -6,11 +6,11 @@ if ($LASTEXITCODE) { throw 'Cargo metadata failed' }
 $graph = $metadata | ConvertFrom-Json
 $package = $graph.packages | Where-Object { $_.id -eq $graph.resolve.root }
 $lock = Get-FileHash -LiteralPath Cargo.lock -Algorithm SHA256
-$runtime = 'base64','fastrand','futures-util','http','httparse','ring','serde','serde_json','tokio','tokio-rustls','tokio-websockets','webpki-roots'
+$runtime = 'base64','fastrand','futures-util','http','http-body-util','httparse','hyper','hyper-util','ring','serde','serde_json','tokio','tokio-rustls','tokio-websockets','webpki-roots'
 $dev = 'rcgen','tokio','tokio-tungstenite'
 $normal = @($package.dependencies | Where-Object { $null -eq $_.kind })
 $tests = @($package.dependencies | Where-Object { $_.kind -eq 'dev' })
-if ($lock.Hash -ne 'E715FD3C4C88B68BBAEEEDAA0D6A607097B35BC8AA543AA619200849DB567B4B' -or
+if ($lock.Hash -ne 'BDC6A370B182E3B789B02CDE10C762810E391074901B23DA2F810B52332FA870' -or
     $graph.workspace_members.Count -ne 1 -or $package.name -ne 'jrtc-rs' -or
     (Compare-Object -CaseSensitive $runtime $normal.name) -or
     (Compare-Object -CaseSensitive $dev $tests.name) -or
@@ -22,11 +22,12 @@ if ($lock.Hash -ne 'E715FD3C4C88B68BBAEEEDAA0D6A607097B35BC8AA543AA619200849DB56
     throw 'Review required for a change to the dependency, licence or build boundary'
 }
 $external = @($graph.packages | Where-Object { $_.id -ne $package.id })
-if ($external.Count -ne 104) { throw 'Unexpected dependency count' }
+if ($external.Count -ne 112) { throw 'Unexpected dependency count' }
 foreach ($crate in $external) {
     $licence = switch ($crate.name) {
         { $_ -in 'bytes','data-encoding','mio','nom','slab','synstructure','tokio','tokio-macros','tokio-tungstenite','tokio-util','tokio-websockets','zmij' } { 'MIT' }
-        { $_ -in 'autocfg','bit-vec','const-oid','fastrand','pin-project-lite','zeroize' } { 'Apache-2.0 OR MIT' }
+        { $_ -in 'http-body','http-body-util','hyper','hyper-util','try-lock','want' } { 'MIT' }
+        { $_ -in 'atomic-waker','autocfg','bit-vec','const-oid','fastrand','pin-project-lite','zeroize' } { 'Apache-2.0 OR MIT' }
         { $_ -in 'asn1-rs-impl','minimal-lexical','rusticata-macros' } { 'MIT/Apache-2.0' }
         { $_ -in 'rustls-webpki','untrusted' } { 'ISC' }
         'ring' { 'Apache-2.0 AND ISC' }
@@ -53,7 +54,7 @@ $production = Get-ChildItem src -Recurse -File
 if ($production | Select-String -Pattern 'janus\.plugin\.|\b(broka|pyo3|python|kafka|redis|extern)\b') {
     throw 'Review production source for a plugin, broker or foreign runtime dependency'
 }
-'jrtc-rs, 12 runtime and 3 dev dependency entries, 104 locked crates, licences and ring linkage checked, no root build script or publication, source boundary scan clean'
+'jrtc-rs, 15 runtime and 3 dev dependency entries, 112 locked crates, licences and ring linkage checked, no root build script or publication, source boundary scan clean'
 
 $rows = Import-Csv -LiteralPath "$PSScriptRoot/operations.csv"
 foreach ($row in $rows) {
