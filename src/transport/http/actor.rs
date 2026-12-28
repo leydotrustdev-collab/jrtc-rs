@@ -281,21 +281,27 @@ impl Actor {
                 continue;
             }
             idle = false;
-            let ended = matches!(response.reply(), Reply::Timeout)
-                || matches!(response.reply(),Reply::Error(e) if e.code==458);
             if response.session_id().is_none()
                 && !matches!(response.reply(), Reply::Error(_) | Reply::Timeout)
             {
                 return Err(Error::Protocol(protocol::Error::InvalidId));
             }
-            if matches!(response.reply(), Reply::Error(_))
-                && response.transaction().is_none()
-                && !ended
-            {
-                return Err(Error::Protocol(protocol::Error::InvalidMessage));
-            }
+            // An error without a transaction describes the GET itself. A
+            // correlated 458 must win the table's scope and completion checks.
+            let poll_ended = match response.reply() {
+                Reply::Timeout => true,
+                Reply::Error(e) if response.transaction().is_none() => {
+                    if e.code != 458 {
+                        return Err(Error::Protocol(protocol::Error::InvalidMessage));
+                    }
+                    true
+                }
+                _ => false,
+            };
             let wire = response.encode().map_err(Error::Protocol)?;
-            if self.table.poll(GENERATION, session, response) || ended {
+            let delivery = self.table.poll(GENERATION, session, response);
+            let ended = poll_ended || delivery.matched_missing(session);
+            if delivery.notify || ended {
                 let budget = self
                     .space
                     .clone()

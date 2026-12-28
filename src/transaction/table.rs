@@ -299,9 +299,8 @@ impl Table {
         self.deliver(generation, Source::WebSocket, response).notify
     }
 
-    pub(crate) fn poll(&self, generation: u64, session: SessionId, response: Response) -> bool {
+    pub(crate) fn poll(&self, generation: u64, session: SessionId, response: Response) -> Delivery {
         self.deliver(generation, Source::Poll(session), response)
-            .notify
     }
 
     fn deliver(&self, generation: u64, source: Source<'_>, response: Response) -> Delivery {
@@ -394,9 +393,15 @@ enum Source<'a> {
     Poll(SessionId),
 }
 
-struct Delivery {
-    notify: bool,
+pub(crate) struct Delivery {
+    pub(crate) notify: bool,
     direct: Direct,
+}
+
+impl Delivery {
+    pub(crate) fn matched_missing(&self, session: SessionId) -> bool {
+        matches!(self.direct, Direct::Missing(id) if id == session)
+    }
 }
 
 pub(crate) enum Direct {

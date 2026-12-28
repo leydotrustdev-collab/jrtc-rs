@@ -279,21 +279,26 @@ async fn claim_requires_opt_in_and_owns_exactly_one_poll_until_destroy() {
     joined(&mut c).await;
 }
 
-#[tokio::test]
-async fn poll_and_post_cannot_complete_another_sessions_transaction() {
-    let (server, cfg) = local().await;
-    let mut c = Client::start(cfg).unwrap();
-    let mut poll1 = create(&server, &c).await;
-    let other = submit(&c, Operation::Create);
-    let (mut post, _, body) = accept(&server).await;
+async fn second_session(server: &TcpListener, c: &Client) -> TcpStream {
+    let other = submit(c, Operation::Create);
+    let (mut post, _, body) = accept(server).await;
     reply(
         &mut post,
         json!({"janus":"success","transaction":body["transaction"],"data":{"id":102}}),
     )
     .await;
     other.wait().await.unwrap();
-    let (mut poll2, url, _) = accept(&server).await;
+    let (poll2, url, _) = accept(server).await;
     assert_eq!(url, "GET /janus/102?rid=2&maxev=16 HTTP/1.1");
+    poll2
+}
+
+#[tokio::test]
+async fn poll_and_post_cannot_complete_another_sessions_transaction() {
+    let (server, cfg) = local().await;
+    let mut c = Client::start(cfg).unwrap();
+    let mut poll1 = create(&server, &c).await;
+    let mut poll2 = second_session(&server, &c).await;
     let a = msg(&c);
     let (mut pa, _, ba) = accept(&server).await;
     let t = &ba["transaction"];
@@ -321,6 +326,127 @@ async fn poll_and_post_cannot_complete_another_sessions_transaction() {
     reply(&mut poll1, event(t)).await;
     assert!(matches!(a.wait().await, Ok(Outcome::Completed(_))));
     joined(&mut c).await;
+}
+
+async fn acknowledged_message(server: &TcpListener, c: &Client) -> Pending {
+    let pending = msg(c);
+    let (mut post, _, body) = accept(server).await;
+    reply(&mut post, ack(&body["transaction"])).await;
+    until(|| pending.stage() == Some(Stage::Acknowledged)).await;
+    pending
+}
+
+fn missing_session() -> Value {
+    json!({"janus":"error","error":{"code":458,"reason":"fixture"}})
+}
+
+async fn assert_ignored_458(
+    server: &TcpListener,
+    c: &mut Client,
+    mut poll: TcpStream,
+    pending: Pending,
+    error: Value,
+) -> TcpStream {
+    let expected = event(&json!(pending.transaction().as_str()));
+    reply(&mut poll, json!([error, expected])).await;
+    let result = timeout(WAIT, pending.wait()).await.unwrap().unwrap();
+    assert!(matches!(result, Outcome::Completed(r) if r.fields() == &expected));
+    let note = timeout(WAIT, c.recv()).await.unwrap().unwrap();
+    assert_eq!(note.fields(), &expected);
+    let (next, path, _) = accept(server).await;
+    assert!(path.starts_with("GET /janus/101?rid="));
+    assert_eq!((c.snapshot().ignored, c.snapshot().repairs), (1, 0));
+    assert_eq!(c.stopped(), None);
+    next
+}
+
+#[tokio::test]
+async fn poll_458_after_completion_preserves_the_next_request() {
+    let (server, cfg) = local().await;
+    let mut c = Client::start(cfg).unwrap();
+    let mut poll = create(&server, &c).await;
+    let first = acknowledged_message(&server, &c).await;
+    let old = json!(first.transaction().as_str());
+    reply(&mut poll, event(&old)).await;
+    first.wait().await.unwrap();
+    timeout(WAIT, c.recv()).await.unwrap().unwrap();
+    let (poll, _, _) = accept(&server).await;
+    let next = acknowledged_message(&server, &c).await;
+    let mut late = missing_session();
+    late["session_id"] = json!(101);
+    late["transaction"] = old;
+    let _renewed = assert_ignored_458(&server, &mut c, poll, next, late).await;
+    joined(&mut c).await;
+}
+
+#[tokio::test]
+async fn poll_458_from_wrong_sender_preserves_the_matching_event() {
+    let (server, cfg) = local().await;
+    let mut c = Client::start(cfg).unwrap();
+    let poll = create(&server, &c).await;
+    let pending = acknowledged_message(&server, &c).await;
+    let mut wrong = missing_session();
+    wrong["session_id"] = json!(101);
+    wrong["sender"] = json!(203);
+    wrong["transaction"] = json!(pending.transaction().as_str());
+    let _renewed = assert_ignored_458(&server, &mut c, poll, pending, wrong).await;
+    joined(&mut c).await;
+}
+
+#[tokio::test]
+async fn poll_458_for_another_sessions_transaction_preserves_both_sessions() {
+    let (server, cfg) = local().await;
+    let mut c = Client::start(cfg).unwrap();
+    let poll = create(&server, &c).await;
+    let _other_poll = second_session(&server, &c).await;
+    let pending = acknowledged_message(&server, &c).await;
+    let other = submit(
+        &c,
+        Operation::Keepalive {
+            session_id: SessionId::new(102).unwrap(),
+        },
+    );
+    let (mut post, _, body) = accept(&server).await;
+    let mut misplaced = missing_session();
+    misplaced["transaction"] = body["transaction"].clone();
+    let _renewed = assert_ignored_458(&server, &mut c, poll, pending, misplaced).await;
+    reply(
+        &mut post,
+        json!({"janus":"ack","session_id":102,"transaction":body["transaction"]}),
+    )
+    .await;
+    assert!(matches!(other.wait().await, Ok(Outcome::Acknowledged(_))));
+    joined(&mut c).await;
+}
+
+#[tokio::test]
+async fn poll_458_matching_request_or_poll_itself_retires_session() {
+    for correlated in [true, false] {
+        let (server, cfg) = local().await;
+        let mut c = Client::start(cfg).unwrap();
+        let mut poll = create(&server, &c).await;
+        let mut error = missing_session();
+        if correlated {
+            let pending = acknowledged_message(&server, &c).await;
+            error["transaction"] = json!(pending.transaction().as_str());
+            reply(&mut poll, error.clone()).await;
+            assert!(matches!(pending.wait().await, Err(Error::Janus(r)) if r.fields() == &error));
+        } else {
+            error["session_id"] = json!(101);
+            reply(&mut poll, error.clone()).await;
+        }
+        let note = timeout(WAIT, c.recv()).await.unwrap().unwrap();
+        assert_eq!(note.fields(), &error);
+        failed(
+            submit(&c, Operation::Keepalive { session_id: sid() })
+                .wait()
+                .await,
+            TransportError::Unsent(Failure::Disconnected),
+        );
+        assert_eq!((c.snapshot().ignored, c.snapshot().repairs), (0, 0));
+        assert_eq!(c.stopped(), None);
+        joined(&mut c).await;
+    }
 }
 
 #[tokio::test]
