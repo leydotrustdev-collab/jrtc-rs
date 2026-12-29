@@ -7,7 +7,7 @@
 mod policy;
 mod table;
 pub use policy::{Completion, Kind};
-pub(crate) use table::{Direct, Table, Ticket};
+pub(crate) use table::{Direct, Expiry, Table, Ticket};
 
 use crate::{
     auth::Credentials,
@@ -70,7 +70,7 @@ pub enum Error {
     Janus(Box<Response>),
     /// The rule was invalid or inappropriate for this operation.
     InvalidPolicy,
-    /// An overlapping mutation is awaiting owner reconciliation.
+    /// The managed session expired or an overlapping mutation awaits reconciliation.
     Fenced,
 }
 
@@ -357,6 +357,9 @@ impl Client {
     }
     pub(crate) fn queued_notifications(&self) -> usize {
         self.socket.queued_notifications()
+    }
+    pub(crate) fn session_expiry(&self) -> Expiry {
+        self.table.session_expiry()
     }
     /// Stop admission, terminate all waiters and join the transport.
     pub async fn shutdown(&mut self) -> Result<(), ws::Error> {

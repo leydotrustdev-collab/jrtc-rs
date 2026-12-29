@@ -77,6 +77,13 @@ impl Link {
         }
     }
 
+    pub fn session_expiry(&self) -> transaction::Expiry {
+        match self {
+            Self::Ws { client, .. } => client.session_expiry(),
+            Self::Http(client) => client.session_expiry(),
+        }
+    }
+
     // Replies and notifications have separate delivery paths. Before committing
     // a lifecycle decision, inspect the entire FIFO prefix already admitted.
     // We are the sole consumer. The count is bounded and later arrivals cannot
@@ -88,6 +95,11 @@ impl Link {
         };
         for _ in 0..queued {
             self.check_next(binding).await?;
+        }
+        // The reader may have received a matching expiry during the scan.
+        // Consult the one-way signal without extending the bounded batch.
+        if self.session_expiry().expired() {
+            return Err(Error::Expired);
         }
         Ok(())
     }
@@ -149,6 +161,8 @@ impl Link {
 
 pub(super) fn failure(kind: Kind, e: transaction::Error) -> Error {
     match e {
+        // A single-use owner never submits another mutation after uncertainty.
+        transaction::Error::Fenced => Error::Expired,
         transaction::Error::Transport(reason) => Error::Request(kind, reason),
         transaction::Error::Janus(r) => match r.reply() {
             Reply::Error(detail) => Error::Rejected(kind, detail.code),

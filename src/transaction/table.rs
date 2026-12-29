@@ -12,7 +12,10 @@ use crate::{
 };
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 use tokio::{
     sync::{Notify, oneshot},
@@ -39,9 +42,38 @@ impl Notifications {
     }
 }
 
+// Only a dedicated, single-use session opts in. Observers keep this one bit
+// after shutdown, without keeping a sender, the table or its payloads alive.
+#[derive(Clone, Default)]
+pub(crate) struct Expiry(Arc<AtomicBool>);
+
+impl Expiry {
+    pub(crate) fn expired(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
+#[derive(Default)]
+struct Managed {
+    binding: Option<(u64, SessionId)>,
+    expiry: Expiry,
+}
+
+impl Managed {
+    fn invalidate(&self, generation: u64, session: Option<SessionId>) {
+        if let Some((g, id)) = self.binding
+            && g == generation
+            && session.is_none_or(|s| s == id)
+        {
+            self.expiry.0.store(true, Ordering::Release);
+        }
+    }
+}
+
 #[derive(Default)]
 struct Book {
     active: Option<u64>,
+    managed: Option<Managed>,
     stopped: bool,
     sequence: u64,
     entries: HashMap<Transaction, Entry>,
@@ -51,6 +83,14 @@ struct Book {
 
 impl Book {
     fn fenced(&self, scope: Scope) -> bool {
+        // Registration and the last revocable writer grant both run under
+        // the same lock as invalidation. Never revoke an already granted write.
+        if let Some(managed) = &self.managed
+            && managed.binding == self.active.zip(scope.session)
+            && managed.expiry.expired()
+        {
+            return true;
+        }
         scope.mutation()
             && self
                 .repairs
@@ -140,6 +180,10 @@ impl Table {
 
     fn lock(&self) -> MutexGuard<'_, Book> {
         self.book.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn session_expiry(&self) -> Expiry {
+        self.lock().managed.get_or_insert_default().expiry.clone()
     }
 
     // A one-shot send can immediately run a waiter that re-enters the table.
@@ -322,6 +366,23 @@ impl Table {
                 result.notify = false;
                 return;
             }
+            // Record expiry before notification enqueue, even without a
+            // transaction. Only a GET-level 458 may bypass correlation.
+            if let Some(managed) = &b.managed {
+                match source {
+                    Source::WebSocket if matches!(response.reply(), Reply::Timeout) => {
+                        managed.invalidate(generation, response.session_id());
+                    }
+                    Source::Poll(session)
+                        if matches!(response.reply(), Reply::Timeout)
+                            || (response.transaction().is_none()
+                                && matches!(response.reply(), Reply::Error(e) if e.code == 458)) =>
+                    {
+                        managed.invalidate(generation, Some(session));
+                    }
+                    _ => {}
+                }
+            }
             let id = match source {
                 Source::Direct(id) => id,
                 _ => match response.transaction() {
@@ -373,6 +434,24 @@ impl Table {
                         _ => Direct::Other,
                     };
                     let entry = b.take(id).expect("matched pending entry");
+                    // Bind before waking the create waiter. A timeout received
+                    // before the reply is covered by the session's FIFO scan.
+                    if let Some(managed) = &mut b.managed {
+                        match (&result.direct, entry.scope.kind, response.reply()) {
+                            (
+                                Direct::Completed,
+                                Kind::Create,
+                                Reply::Success { id: Some(id), .. },
+                            ) => {
+                                managed.binding =
+                                    SessionId::new(id.get()).ok().map(|s| (generation, s));
+                            }
+                            (Direct::Missing(id), _, _) => {
+                                managed.invalidate(generation, Some(*id))
+                            }
+                            _ => {}
+                        }
+                    }
                     let reply = Box::new(response);
                     let outcome = match action {
                         Action::Admit => Ok(Outcome::Acknowledged(reply)),
@@ -457,7 +536,7 @@ impl Ticket {
             if entry.stage != Stage::Queued {
                 return false;
             }
-            // A different write can become uncertain while this one is queued.
+            // Expiry or an uncertain write can fence a still-queued command.
             if b.fenced(entry.scope) {
                 let revoked = b.take(&self.id).expect("queued ticket");
                 ready.resolve(revoked, Err(Error::Fenced));

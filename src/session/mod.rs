@@ -21,6 +21,9 @@
 //! ```
 
 mod actor;
+#[cfg(test)]
+#[path = "../../tests/session/inflight.rs"]
+mod inflight;
 mod link;
 
 use crate::{
@@ -189,6 +192,7 @@ enum Intent {
 /// Read-only observation. Clones do not prolong transport ownership.
 #[derive(Clone)]
 pub struct Observer {
+    expiry: crate::transaction::Expiry,
     intent: watch::Receiver<Intent>,
     state: watch::Receiver<Snapshot>,
 }
@@ -209,6 +213,12 @@ impl Observer {
         let mut s = self.state.borrow().clone();
         if stopped && !s.phase.terminal() {
             s.phase = Phase::Lost(Error::Worker);
+            s.valid_until = None;
+            s.next_keepalive = None;
+        } else if s.phase == Phase::Active && self.expiry.expired() {
+            // Ingress can fence the scope before the supervisor is polled.
+            // Only the supervisor may publish terminal cleanup evidence.
+            s.phase = Phase::Closing;
             s.valid_until = None;
             s.next_keepalive = None;
         }
@@ -289,6 +299,7 @@ impl Session {
             valid_until: None,
         });
         let observer = Observer {
+            expiry: link.session_expiry(),
             intent: rx.clone(),
             state: view,
         };
@@ -324,7 +335,13 @@ impl Session {
         if let Phase::Lost(e) = s.phase {
             return Err(e);
         }
-        self.view.current().ok_or(Error::Closed)
+        self.view.current().ok_or_else(|| {
+            if self.view.expiry.expired() {
+                Error::Expired
+            } else {
+                Error::Closed
+            }
+        })
     }
 
     /// Request a heartbeat now and wait for its ACK. Overlapping callers may

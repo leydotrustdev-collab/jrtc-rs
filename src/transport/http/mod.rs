@@ -323,6 +323,10 @@ impl Client {
         self.events.len()
     }
 
+    pub(crate) fn session_expiry(&self) -> transaction::Expiry {
+        self.table.session_expiry()
+    }
+
     /// Observe the terminal reason without waiting for notifications.
     pub fn stopped(&self) -> Option<Error> {
         self.terminal.get().copied()
