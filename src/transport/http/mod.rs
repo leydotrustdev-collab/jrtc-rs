@@ -30,7 +30,7 @@ use tokio_rustls::rustls::{
     pki_types::{CertificateDer, ServerName},
 };
 
-const GENERATION: u64 = 1;
+pub(crate) const GENERATION: u64 = 1;
 const COMMANDS: usize = 8;
 const ITEMS: usize = 256;
 const BYTES: usize = 8 * MAX_BYTES;
@@ -244,6 +244,20 @@ impl Client {
             token: auth.token.map(str::to_owned),
             secret: auth.secret.map(str::to_owned),
         }));
+        Ok(())
+    }
+
+    // A dedicated session may cancel a heartbeat immediately before destroy.
+    // Wait for its I/O slot to be returned. Exclusive access prevents a competing
+    // submit until the session submits its own command. No ticket is issued here.
+    pub(crate) async fn wait_for_slot(
+        &mut self,
+        deadline: Instant,
+    ) -> Result<(), transaction::Error> {
+        let _slot = tokio::time::timeout_at(deadline, self.permits.acquire())
+            .await
+            .map_err(|_| unsent(Failure::Timeout))?
+            .map_err(|_| unsent(Failure::Disconnected))?;
         Ok(())
     }
 

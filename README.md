@@ -108,8 +108,37 @@ independent of the 35-second maximum per poll. Each GET requests up to 16
 events. Bodies are capped at 1 MiB while streaming. Pending requests and
 repairs share 256 slots. Pending data and queued notifications each have an
 8 MiB wire budget, with at most 256 notifications. Socket buffers, parsed
-objects and caller-owned results need additional memory. There is no automatic
-recovery, media negotiation or background session keepalive service.
+objects and caller-owned results need additional memory. The low-level HTTP
+client leaves session keepalive scheduling to its caller.
+
+## Managed Janus session
+
+Use `session::Session::websocket` or `session::Session::http` on a Tokio runtime.
+Each owner starts one dedicated transport with fixed credentials (1,024 bytes
+combined). Leave WebSocket reconnects at zero. The session consumes lifecycle
+notifications and discards unrelated events. It provides no handle operations,
+event subscription, claim, automatic recovery or media negotiation.
+
+1. Keep an `observer()` and share the owner with `Arc`. Concurrent `create().await`
+   calls share one allocation and a 10 s default deadline. Save the whole binding,
+   including the process-local generation. Check `observer.is_current(binding)`
+   before using it. A session ID can be reused.
+2. Set `session::Config::session_timeout` within the node's verified timeout.
+   The default is 60 s. Both transports send a Janus keepalive after about 25 s
+   with up to 10% jitter. `keepalive().await` requests an earlier heartbeat.
+   Only a matching ACK refreshes the local deadline, measured from dispatch.
+   A missed ACK (5 s by default), expiry or transport loss revokes the binding.
+   HTTP retains one long poll. WebSocket control pings never refresh the session.
+3. Await `close()` explicitly. Its first caller fences the binding immediately.
+   Concurrent callers share the same cleanup budget (at most 5 s), at most one
+   destroy and the local worker join. Cancelling a waiter leaves the worker
+   responsible for the result. Owner drop alone requests local shutdown.
+4. Inspect `observer.finished().await`. A lost response can leave a create or
+   destroy in `repair`. Preserve that record and the binding for authoritative
+   reconciliation. Evidence lives in memory. A replacement requires a new owner.
+   Never replay uncertain cleanup against a reused numeric ID.
+
+The [session tests](tests/session) use isolated peers. Live qualification is pending.
 
 ## Build and verify
 
