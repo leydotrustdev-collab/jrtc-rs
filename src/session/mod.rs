@@ -215,7 +215,8 @@ impl Observer {
             s.phase = Phase::Lost(Error::Worker);
             s.valid_until = None;
             s.next_keepalive = None;
-        } else if s.phase == Phase::Active && self.expiry.expired() {
+        } else if s.phase == Phase::Active && (self.expiry.expired() || self.expiry.disconnected())
+        {
             // Ingress can fence the scope before the supervisor is polled.
             // Only the supervisor may publish terminal cleanup evidence.
             s.phase = Phase::Closing;
@@ -332,12 +333,17 @@ impl Session {
             }
         });
         let s = self.view.observe(|s| s.phase == Phase::Active).await;
-        if let Phase::Lost(e) = s.phase {
-            return Err(e);
+        match s.phase {
+            Phase::Lost(e) => return Err(e),
+            // Orderly shutdown also ends the WebSocket generation.
+            Phase::Closed => return Err(Error::Closed),
+            _ => {}
         }
         self.view.current().ok_or_else(|| {
             if self.view.expiry.expired() {
                 Error::Expired
+            } else if self.view.expiry.disconnected() {
+                Error::WebSocket(ws::Error::Disconnected)
             } else {
                 Error::Closed
             }

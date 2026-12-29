@@ -42,14 +42,24 @@ impl Notifications {
     }
 }
 
-// Only a dedicated, single-use session opts in. Observers keep this one bit
+// Only a dedicated, single-use session opts in. Observers keep these flags
 // after shutdown, without keeping a sender, the table or its payloads alive.
 #[derive(Clone, Default)]
-pub(crate) struct Expiry(Arc<AtomicBool>);
+pub(crate) struct Expiry(Arc<Signals>);
+
+#[derive(Default)]
+struct Signals {
+    expired: AtomicBool,
+    disconnected: AtomicBool,
+}
 
 impl Expiry {
     pub(crate) fn expired(&self) -> bool {
-        self.0.load(Ordering::Acquire)
+        self.0.expired.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn disconnected(&self) -> bool {
+        self.0.disconnected.load(Ordering::Acquire)
     }
 }
 
@@ -65,7 +75,7 @@ impl Managed {
             && g == generation
             && session.is_none_or(|s| s == id)
         {
-            self.expiry.0.store(true, Ordering::Release);
+            self.expiry.0.expired.store(true, Ordering::Release);
         }
     }
 }
@@ -494,7 +504,14 @@ pub(crate) enum Direct {
 pub(crate) struct Generation<'a>(&'a Table);
 impl Drop for Generation<'_> {
     fn drop(&mut self) {
-        self.0.disconnect();
+        // The WebSocket generation ends before the owner can necessarily
+        // drain notifications. Revoke visibility before waking any waiters.
+        self.0.update(|book, ready| {
+            if let Some(managed) = &book.managed {
+                managed.expiry.0.disconnected.store(true, Ordering::Release);
+            }
+            book.close(Failure::Disconnected, ready);
+        });
     }
 }
 

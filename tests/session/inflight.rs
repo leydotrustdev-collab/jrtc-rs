@@ -34,7 +34,14 @@ async fn flush_events(peer: &mut Peer, foreign: usize, expired: bool) {
     assert!(matches!(peer.next().await,Some(Ok(Message::Pong(n))) if n.as_ref()==[1,2,3]));
 }
 
-async fn during_scan(close: bool) {
+enum Scenario {
+    Activation,
+    Cleanup,
+    LossDuringScan,
+    LossWhileActive,
+}
+
+async fn during_scan(scenario: Scenario) {
     let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let transport =
         ws::Config::new(&format!("ws://{}/janus", server.local_addr().unwrap())).unwrap();
@@ -98,6 +105,50 @@ async fn during_scan(close: bool) {
         (1..200).contains(&queued()),
         "first scan must be in progress"
     );
+    if matches!(
+        scenario,
+        Scenario::LossDuringScan | Scenario::LossWhileActive
+    ) {
+        let saved = view.snapshot().binding.unwrap();
+        if matches!(scenario, Scenario::LossWhileActive) {
+            tokio::task::yield_now().await;
+            assert!(worker.as_mut().now_or_never().is_none());
+            assert_eq!(owner.create().await, Ok(saved));
+            assert!(view.is_current(saved));
+        }
+        flush_events(&mut peer, 24, false).await;
+        // Confirm transport termination independently of the paused owner.
+        drop(peer);
+        while monitor.snapshot().tasks != 0 {
+            tokio::task::yield_now().await;
+        }
+        assert!(queued() > 0);
+        let mut late = Box::pin(owner.create());
+        let mut result = late.as_mut().now_or_never();
+        assert!(
+            !matches!(result, Some(Ok(_))),
+            "late create accepted a dead generation"
+        );
+        assert!(!view.is_current(saved));
+        assert_ne!(view.snapshot().phase, Phase::Active);
+        tokio::task::yield_now().await;
+        if worker.as_mut().now_or_never().is_none() {
+            assert!(view.current().is_none(), "published after transport loss");
+            worker.await;
+        }
+        if result.is_none() {
+            result = Some(late.await);
+        }
+        assert!(matches!(result, Some(Err(Error::WebSocket(_)))));
+        assert!(matches!(owner.close().await, Err(Error::WebSocket(_))));
+        let terminal = view.finished().await;
+        assert!(matches!(terminal.phase, Phase::Lost(Error::WebSocket(_))));
+        assert_eq!(terminal.binding, Some(saved));
+        assert!(terminal.repair.is_none());
+        assert!(view.current().is_none());
+        return;
+    }
+    let close = matches!(scenario, Scenario::Cleanup);
     if close {
         // Refill after the first count so the final pre-destroy scan also yields.
         assert!(owner.close().now_or_never().is_none());
@@ -147,16 +198,36 @@ async fn during_scan(close: bool) {
 
 #[tokio::test]
 async fn timeout_during_activation_scan_fences_late_creator() {
-    timeout(Duration::from_secs(6), during_scan(false))
+    timeout(Duration::from_secs(6), during_scan(Scenario::Activation))
         .await
         .unwrap();
 }
 
 #[tokio::test]
 async fn timeout_during_cleanup_scan_blocks_destroy() {
-    timeout(Duration::from_secs(6), during_scan(true))
+    timeout(Duration::from_secs(6), during_scan(Scenario::Cleanup))
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn websocket_loss_fences_active_binding_before_owner_runs() {
+    timeout(
+        Duration::from_secs(6),
+        during_scan(Scenario::LossWhileActive),
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn websocket_loss_during_scan_prevents_activation() {
+    timeout(
+        Duration::from_secs(6),
+        during_scan(Scenario::LossDuringScan),
+    )
+    .await
+    .unwrap();
 }
 
 #[tokio::test]

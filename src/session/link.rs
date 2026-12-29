@@ -98,20 +98,30 @@ impl Link {
         }
         // The reader may have received a matching expiry during the scan.
         // Consult the one-way signal without extending the bounded batch.
-        if self.session_expiry().expired() {
+        let signal = self.session_expiry();
+        if signal.expired() {
             return Err(Error::Expired);
         }
+        if let Self::Ws { client, .. } = self
+            && signal.disconnected()
+        {
+            return Err(Self::ws_loss(client));
+        }
         Ok(())
+    }
+
+    fn ws_loss(client: &transaction::Client) -> Error {
+        Error::WebSocket(match client.state().phase {
+            ws::Phase::Stopped(Some(e)) => e,
+            _ => ws::Error::Disconnected,
+        })
     }
 
     async fn check_next(&mut self, binding: Binding) -> Result<(), Error> {
         let response = match self {
             Self::Ws { client, .. } => {
                 let Some(frame) = client.recv().await else {
-                    return Err(Error::WebSocket(match client.state().phase {
-                        ws::Phase::Stopped(Some(e)) => e,
-                        _ => ws::Error::Disconnected,
-                    }));
+                    return Err(Self::ws_loss(client));
                 };
                 if frame.generation != binding.connection {
                     return Err(Error::WebSocket(ws::Error::Disconnected));
