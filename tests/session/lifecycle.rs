@@ -20,6 +20,8 @@ use tokio_tungstenite::{
     },
 };
 
+#[path = "expiry.rs"]
+mod expiry;
 #[path = "rest.rs"]
 mod rest;
 

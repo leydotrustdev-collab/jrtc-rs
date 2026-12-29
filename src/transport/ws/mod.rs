@@ -443,6 +443,10 @@ impl Connection {
     pub async fn recv(&mut self) -> Option<Frame> {
         self.incoming.recv().await.map(|(frame, _)| frame)
     }
+
+    pub(crate) fn queued_notifications(&self) -> usize {
+        self.incoming.len()
+    }
     /// Stop even during opening, backoff or blocked I/O and join the supervisor.
     /// Safe to await again after cancellation. Pending input is discarded.
     pub async fn shutdown(&mut self) -> Result<(), Error> {

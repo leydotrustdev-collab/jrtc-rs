@@ -77,38 +77,53 @@ impl Link {
         }
     }
 
-    // The transaction layer still owns correlation. Drain only this dedicated
-    // client's notifications. Check scope before accepting a lifecycle event.
+    // Replies and notifications have separate delivery paths. Before committing
+    // a lifecycle decision, inspect the entire FIFO prefix already admitted.
+    // We are the sole consumer. The count is bounded and later arrivals cannot
+    // extend this check, even if recv yields for cooperative scheduling.
+    pub async fn check_queued(&mut self, binding: Binding) -> Result<(), Error> {
+        let queued = match self {
+            Self::Ws { client, .. } => client.queued_notifications(),
+            Self::Http(client) => client.queued_notifications(),
+        };
+        for _ in 0..queued {
+            self.check_next(binding).await?;
+        }
+        Ok(())
+    }
+
+    async fn check_next(&mut self, binding: Binding) -> Result<(), Error> {
+        let response = match self {
+            Self::Ws { client, .. } => {
+                let Some(frame) = client.recv().await else {
+                    return Err(Error::WebSocket(match client.state().phase {
+                        ws::Phase::Stopped(Some(e)) => e,
+                        _ => ws::Error::Disconnected,
+                    }));
+                };
+                if frame.generation != binding.connection {
+                    return Err(Error::WebSocket(ws::Error::Disconnected));
+                }
+                Response::decode(frame.as_bytes())
+                    .map_err(|e| Error::WebSocket(ws::Error::Protocol(e)))?
+            }
+            Self::Http(client) => client.recv().await.map_err(Error::Http)?,
+        };
+        if response
+            .session_id()
+            .is_none_or(|id| id == binding.session_id)
+            && (matches!(response.reply(), Reply::Timeout)
+                || matches!(response.reply(), Reply::Error(e) if e.code == 458))
+        {
+            return Err(Error::Expired);
+        }
+        Ok(())
+    }
+
     pub async fn loss(&mut self, binding: Binding) -> Error {
         loop {
-            let response = match self {
-                Self::Ws { client, .. } => {
-                    let Some(frame) = client.recv().await else {
-                        return Error::WebSocket(match client.state().phase {
-                            ws::Phase::Stopped(Some(e)) => e,
-                            _ => ws::Error::Disconnected,
-                        });
-                    };
-                    if frame.generation != binding.connection {
-                        return Error::WebSocket(ws::Error::Disconnected);
-                    }
-                    match Response::decode(frame.as_bytes()) {
-                        Ok(response) => response,
-                        Err(e) => return Error::WebSocket(ws::Error::Protocol(e)),
-                    }
-                }
-                Self::Http(client) => match client.recv().await {
-                    Ok(response) => response,
-                    Err(e) => return Error::Http(e),
-                },
-            };
-            if response
-                .session_id()
-                .is_none_or(|id| id == binding.session_id)
-                && (matches!(response.reply(), Reply::Timeout)
-                    || matches!(response.reply(), Reply::Error(e) if e.code == 458))
-            {
-                return Error::Expired;
+            if let Err(loss) = self.check_next(binding).await {
+                return loss;
             }
             // Keep the independent close signal and timers pollable under load.
             tokio::task::yield_now().await;

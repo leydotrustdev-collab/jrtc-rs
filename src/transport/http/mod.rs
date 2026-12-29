@@ -319,6 +319,10 @@ impl Client {
         }
     }
 
+    pub(crate) fn queued_notifications(&self) -> usize {
+        self.events.len()
+    }
+
     /// Observe the terminal reason without waiting for notifications.
     pub fn stopped(&self) -> Option<Error> {
         self.terminal.get().copied()

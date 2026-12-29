@@ -36,6 +36,17 @@ async fn closing(control: &mut Control) -> Result<Instant, Error> {
     }
 }
 
+// Checking a backlog can yield. Re-read ownership before publishing or sending.
+fn requested_close(control: &Control) -> Result<Option<Instant>, Error> {
+    if let Intent::Close(deadline) = *control.borrow() {
+        Ok(Some(deadline))
+    } else if control.has_changed().is_err() {
+        Err(Error::Dropped)
+    } else {
+        Ok(None)
+    }
+}
+
 pub(super) async fn run(
     mut link: Link,
     config: Config,
@@ -106,6 +117,9 @@ async fn lifecycle(
             .await
             .map_err(|e| failure(Kind::Destroy, e))?;
     }
+    // Close can win a select while loss detection yields behind a foreign
+    // notification. Recheck after any HTTP slot wait, before issuing a ticket.
+    link.check_queued(binding).await?;
     let destroy = link
         .submit(connection, Operation::Destroy { session_id }, deadline)
         .map_err(|e| failure(Kind::Destroy, e))?;
@@ -155,18 +169,19 @@ async fn maintain(
     state: &State,
 ) -> Result<Instant, Error> {
     let mut acks = 0;
+    let mut valid_until = sent + config.session_timeout;
     loop {
+        // A correlated success alone cannot override an earlier expiry. This
+        // check also precedes the close-during-create path below.
+        link.check_queued(binding).await?;
         // Bound liveness from dispatch, not from a potentially delayed ACK.
         let expires = sent + config.session_timeout;
         let now = Instant::now();
-        if now >= expires {
+        if now >= valid_until {
             return Err(Error::Liveness);
         }
-        if let Intent::Close(deadline) = *control.borrow() {
+        if let Some(deadline) = requested_close(control)? {
             return Ok(deadline.min(expires));
-        }
-        if control.has_changed().is_err() {
-            return Err(Error::Dropped);
         }
         let factor = f64::from(fastrand::u32(900..=1100)) / 1000.0;
         let due = (now + config.keepalive_interval.mul_f64(factor))
@@ -192,14 +207,19 @@ async fn maintain(
             _ = sleep_until(due) => {}
         }
 
+        link.check_queued(binding).await?;
         sent = Instant::now();
         if sent >= expires {
             return Err(Error::Liveness);
         }
-        let deadline = (sent + config.keepalive_timeout).min(expires);
+        if let Some(deadline) = requested_close(control)? {
+            return Ok(deadline.min(expires));
+        }
+        // Keep the old fence until both the ACK and queued events are checked.
+        valid_until = (sent + config.keepalive_timeout).min(expires);
         state.send_modify(|s| {
             s.next_keepalive = None;
-            s.valid_until = Some(deadline);
+            s.valid_until = Some(valid_until);
         });
         let beat = link
             .submit(
@@ -207,19 +227,17 @@ async fn maintain(
                 Operation::Keepalive {
                     session_id: binding.session_id,
                 },
-                deadline,
+                valid_until,
             )
             .map_err(|e| failure(Kind::Keepalive, e))?;
         tokio::select! {
             biased;
             loss = link.loss(binding) => return Err(loss),
             result = beat.wait() => match result.map_err(|e| failure(Kind::Keepalive, e))? {
-                // Even a timely ACK cannot revive a binding after a stalled worker.
-                Outcome::Acknowledged(_) if Instant::now() >= deadline => return Err(Error::Liveness),
                 Outcome::Acknowledged(_) => acks += 1,
                 _ => return Err(Error::Worker),
             },
-            close = closing(control) => return Ok(close?.min(deadline)),
+            close = closing(control) => return Ok(close?.min(valid_until)),
         }
     }
 }

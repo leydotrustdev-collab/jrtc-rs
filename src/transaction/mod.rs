@@ -355,6 +355,9 @@ impl Client {
     pub async fn recv(&mut self) -> Option<ws::Frame> {
         self.socket.recv().await
     }
+    pub(crate) fn queued_notifications(&self) -> usize {
+        self.socket.queued_notifications()
+    }
     /// Stop admission, terminate all waiters and join the transport.
     pub async fn shutdown(&mut self) -> Result<(), ws::Error> {
         self.table.stop();
