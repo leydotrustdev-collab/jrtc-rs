@@ -177,6 +177,16 @@ impl Auth {
 
 type Event = (protocol::Wire, OwnedSemaphorePermit);
 
+// Submission only. A plugin cannot own a second poller or change credentials.
+struct Dispatch {
+    table: Arc<Table>,
+    auth: watch::Sender<Arc<Auth>>,
+    permits: Arc<Semaphore>,
+    commands: mpsc::Sender<actor::Command>,
+    allow_claim: bool,
+    terminal: Arc<OnceLock<Error>>,
+}
+
 /// One supervised HTTP generation. Use a fresh client after a poll gap.
 /// The default event queue holds at most 256 messages and 8 MiB of wire data.
 pub struct Client {
@@ -270,6 +280,34 @@ impl Client {
         completion: Completion,
         deadline: Instant,
     ) -> Result<Pending, transaction::Error> {
+        self.dispatch().submit(op, completion, deadline)
+    }
+    fn dispatch(&self) -> Dispatch {
+        Dispatch {
+            table: self.table.clone(),
+            auth: self.auth.clone(),
+            permits: self.permits.clone(),
+            commands: self.commands.clone(),
+            allow_claim: self.allow_claim,
+            terminal: self.terminal.clone(),
+        }
+    }
+    pub(crate) fn plugin_port(&self) -> crate::plugin::Port {
+        let tx = self.dispatch();
+        crate::plugin::Port::new(
+            self.table.clone(),
+            Box::new(move |_, op, policy, deadline| tx.submit(op, policy, deadline)),
+        )
+    }
+}
+
+impl Dispatch {
+    fn submit(
+        &self,
+        op: Operation,
+        completion: Completion,
+        deadline: Instant,
+    ) -> Result<Pending, transaction::Error> {
         if self.terminal.get().is_some() {
             return Err(unsent(Failure::Disconnected));
         }
@@ -309,7 +347,9 @@ impl Client {
         })?;
         Ok(pending)
     }
+}
 
+impl Client {
     /// Receive ordered notifications. A terminal error after draining indicates a
     /// gap or shutdown. Late events may still be notifications.
     pub async fn recv(&mut self) -> Result<Response, Error> {

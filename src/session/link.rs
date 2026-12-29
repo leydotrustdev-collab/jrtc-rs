@@ -20,6 +20,34 @@ pub(super) enum Link {
 }
 
 impl Link {
+    pub fn plugin_port(&self) -> crate::plugin::Port {
+        match self {
+            Self::Ws {
+                client,
+                token,
+                secret,
+            } => {
+                let sender = client.sender();
+                let (token, secret) = (token.clone(), secret.clone());
+                crate::plugin::Port::new(
+                    client.table.clone(),
+                    Box::new(move |generation, op, policy, deadline| {
+                        sender.submit(
+                            generation,
+                            op,
+                            &Credentials {
+                                token: token.as_deref(),
+                                secret: secret.as_deref(),
+                            },
+                            policy,
+                            deadline,
+                        )
+                    }),
+                )
+            }
+            Self::Http(client) => client.plugin_port(),
+        }
+    }
     pub fn websocket(config: ws::Config, auth: &Credentials<'_>) -> Result<Self, Error> {
         if config.reconnects != 0
             || auth.token.map_or(0, str::len) + auth.secret.map_or(0, str::len) > 1024
@@ -171,7 +199,6 @@ impl Link {
 
 pub(super) fn failure(kind: Kind, e: transaction::Error) -> Error {
     match e {
-        // A single-use owner never submits another mutation after uncertainty.
         transaction::Error::Fenced => Error::Expired,
         transaction::Error::Transport(reason) => Error::Request(kind, reason),
         transaction::Error::Janus(r) => match r.reply() {

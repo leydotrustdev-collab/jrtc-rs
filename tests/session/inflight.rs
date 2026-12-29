@@ -73,6 +73,7 @@ async fn during_scan(scenario: Scenario) {
     });
     let config = Config::default();
     let owner = Session {
+        plugins: link.plugin_port(),
         config,
         intent,
         view: Observer {

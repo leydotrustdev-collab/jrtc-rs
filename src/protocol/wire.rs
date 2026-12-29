@@ -11,7 +11,7 @@ pub struct Wire(Vec<u8>);
 redacted!(Wire);
 
 impl Wire {
-    pub(super) fn encode(value: &impl Serialize) -> Result<Self> {
+    pub(crate) fn encode(value: &impl Serialize) -> Result<Self> {
         let mut wire = Self(Vec::new());
         serde_json::to_writer(&mut wire, value).map_err(|_| Error::Limit)?;
         Ok(wire)

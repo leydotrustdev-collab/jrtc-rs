@@ -172,7 +172,7 @@ pub struct Snapshot {
     pub phase: Phase,
     /// Last allocation if known, retained after loss for reconciliation.
     pub binding: Option<Binding>,
-    /// Unresolved create or destroy, retained on termination.
+    /// Unresolved create, plugin command or destroy, retained on termination.
     pub repair: Option<Repair>,
     /// Number of correlated heartbeat ACKs.
     pub keepalives: u64,
@@ -199,6 +199,7 @@ pub struct Observer {
 
 /// Single-use session owner. It owns the transport and uses fixed credentials.
 pub struct Session {
+    pub(crate) plugins: crate::plugin::Port,
     config: Config,
     intent: watch::Sender<Intent>,
     view: Observer,
@@ -304,8 +305,10 @@ impl Session {
             intent: rx.clone(),
             state: view,
         };
+        let plugins = link.plugin_port();
         let task = tokio::spawn(actor::run(link, config, generation, rx, state));
         Ok(Self {
+            plugins,
             config,
             intent,
             view: observer,
@@ -374,6 +377,7 @@ impl Session {
     /// All callers share the first deadline, including after waiter cancellation.
     /// Inspect [Observer::finished] for any required external reconciliation.
     pub async fn close(&self) -> Result<(), Error> {
+        self.plugins.stop();
         self.intent.send_if_modified(|i| {
             if matches!(i, Intent::Close(_)) {
                 return false;

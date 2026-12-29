@@ -7,7 +7,8 @@ use super::{
     unsent,
 };
 use crate::{
-    protocol::{self, Reply, Response, SessionId, Transaction},
+    plugin::Registry,
+    protocol::{self, HandleId, Reply, Response, SessionId, Transaction},
     transport::{Failure, TransportError, ws},
 };
 use std::{
@@ -33,12 +34,15 @@ pub(super) struct Entry {
 }
 
 #[derive(Default)]
-struct Notifications(Vec<oneshot::Sender<()>>);
+struct Notifications {
+    replies: Vec<oneshot::Sender<()>>,
+    plugins: Option<Arc<Registry>>,
+}
 
 impl Notifications {
     fn resolve(&mut self, entry: Entry, result: ResultSlot) {
         entry.decision.publish(result);
-        self.0.push(entry.reply);
+        self.replies.push(entry.reply);
     }
 }
 
@@ -82,6 +86,7 @@ impl Managed {
 
 #[derive(Default)]
 struct Book {
+    plugins: std::sync::Weak<Registry>,
     active: Option<u64>,
     managed: Option<Managed>,
     stopped: bool,
@@ -92,7 +97,17 @@ struct Book {
 }
 
 impl Book {
+    fn plugin(scope: Scope) -> bool {
+        scope.handle.is_some() || scope.kind == super::Kind::Attach
+    }
+
     fn fenced(&self, scope: Scope) -> bool {
+        if Self::plugin(scope)
+            && let Some(registry) = self.plugins.upgrade()
+            && !registry.accepts(scope.handle)
+        {
+            return true;
+        }
         // Registration and the last revocable writer grant both run under
         // the same lock as invalidation. Never revoke an already granted write.
         if let Some(managed) = &self.managed
@@ -121,6 +136,12 @@ impl Book {
             TransportError::Unsent(reason)
         } else {
             if e.scope.mutation() {
+                if Self::plugin(e.scope)
+                    && let Some(registry) = self.plugins.upgrade()
+                {
+                    registry.uncertain.store(true, Ordering::Release);
+                    ready.plugins = Some(registry);
+                }
                 let generation = self.active.expect("entries belong to an open generation");
                 self.repairs.insert(id.clone(), (generation, e.scope));
                 self.stats.repairs = self.repairs.len();
@@ -196,6 +217,24 @@ impl Table {
         self.lock().managed.get_or_insert_default().expiry.clone()
     }
 
+    pub(crate) fn install_plugins(&self, registry: &Arc<Registry>) {
+        self.lock().plugins = Arc::downgrade(registry);
+    }
+
+    pub(crate) fn cancel_plugins(&self) {
+        self.update(|book, ready| {
+            let ids: Vec<_> = book
+                .entries
+                .iter()
+                .filter(|(_, e)| Book::plugin(e.scope))
+                .map(|(id, _)| id.clone())
+                .collect();
+            for id in ids {
+                book.fail(&id, Failure::Cancelled, ready);
+            }
+        });
+    }
+
     // A one-shot send can immediately run a waiter that re-enters the table.
     // Commit the whole batch first, including on early returns from change.
     fn update<T>(&self, change: impl FnOnce(&mut Book, &mut Notifications) -> T) -> T {
@@ -204,8 +243,11 @@ impl Table {
             let mut book = self.lock();
             change(&mut book, &mut ready)
         };
-        for reply in ready.0 {
+        for reply in ready.replies {
             let _ = reply.send(());
+        }
+        if let Some(registry) = ready.plugins {
+            registry.changed.notify_waiters();
         }
         result
     }
@@ -230,7 +272,13 @@ impl Table {
     }
 
     pub(crate) fn disconnect(&self) {
-        self.update(|b, ready| b.close(Failure::Disconnected, ready));
+        self.update(|b, ready| {
+            if let Some(registry) = b.plugins.upgrade() {
+                registry.closing.store(true, Ordering::Release);
+                ready.plugins = Some(registry);
+            }
+            b.close(Failure::Disconnected, ready);
+        });
     }
 
     pub(crate) fn retire(&self, session: SessionId) {
@@ -303,7 +351,7 @@ impl Table {
     fn fail(&self, id: &Transaction, reason: Failure) -> bool {
         self.update(|b, ready| {
             b.fail(id, reason, ready);
-            !ready.0.is_empty()
+            !ready.replies.is_empty()
         })
     }
     pub(super) fn reject(&self, id: &Transaction) {
@@ -367,6 +415,30 @@ impl Table {
                 | Reply::Error(_)
                 | Reply::ServerInfo(_)
         );
+        // Capture only a known sender on this managed session. Encode outside
+        // the book lock and wake the subscriber after transaction resolution.
+        let event = if notify && let Some(sender) = response.sender() {
+            let book = self.lock();
+            let target = book
+                .managed
+                .as_ref()
+                .and_then(|m| m.binding)
+                .filter(|&(g, id)| {
+                    g == generation
+                        && response.session_id() == Some(id)
+                        && matches!(source, Source::WebSocket | Source::Poll(_))
+                        && !matches!(source, Source::Poll(s) if s != id)
+                })
+                .and_then(|_| book.plugins.upgrade())
+                .and_then(|registry| registry.find(sender));
+            drop(book);
+            target.map(|slot| {
+                let wire = slot.receive(&response);
+                (slot, wire)
+            })
+        } else {
+            None
+        };
         let mut result = Delivery {
             notify,
             direct: Direct::Other,
@@ -375,6 +447,22 @@ impl Table {
             if b.active != Some(generation) {
                 result.notify = false;
                 return;
+            }
+            if matches!(response.reply(), Reply::Detached)
+                && let Some(sender) = response.sender()
+                && let Some((g, session)) = b.managed.as_ref().and_then(|m| m.binding)
+                && g == generation
+                && response.session_id() == Some(session)
+                && (matches!(source, Source::WebSocket)
+                    || matches!(source, Source::Poll(s) if s == session))
+                && let Some(registry) = b.plugins.upgrade()
+            {
+                if let Some(slot) = registry.find(sender) {
+                    slot.retired.store(true, Ordering::Release);
+                } else if b.entries.values().any(|e| e.scope.kind == Kind::Attach) {
+                    registry.withdrawn(sender);
+                    ready.plugins = Some(registry);
+                }
             }
             // Record expiry before notification enqueue, even without a
             // transaction. Only a GET-level 458 may bypass correlation.
@@ -444,6 +532,24 @@ impl Table {
                         _ => Direct::Other,
                     };
                     let entry = b.take(id).expect("matched pending entry");
+                    if let Some(registry) = b.plugins.upgrade() {
+                        match (entry.scope.kind, response.reply()) {
+                            (Kind::Attach, Reply::Success { id: Some(id), .. }) => {
+                                registry.attached(HandleId::new(id.get()).expect("nonzero ID"));
+                                ready.plugins = Some(registry);
+                            }
+                            (Kind::Detach, Reply::Success { .. })
+                            | (_, Reply::Error(protocol::JanusError { code: 459, .. })) => {
+                                if let Some(slot) =
+                                    entry.scope.handle.and_then(|id| registry.find(id))
+                                {
+                                    slot.retired.store(true, Ordering::Release);
+                                    ready.plugins = Some(registry);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
                     // Bind before waking the create waiter. A timeout received
                     // before the reply is covered by the session's FIFO scan.
                     if let Some(managed) = &mut b.managed {
@@ -457,7 +563,8 @@ impl Table {
                                     SessionId::new(id.get()).ok().map(|s| (generation, s));
                             }
                             (Direct::Missing(id), _, _) => {
-                                managed.invalidate(generation, Some(*id))
+                                managed.invalidate(generation, Some(*id));
+                                ready.plugins = b.plugins.upgrade();
                             }
                             _ => {}
                         }
@@ -472,6 +579,11 @@ impl Table {
                 }
             }
         });
+        if result.notify
+            && let Some((slot, Some(wire))) = event
+        {
+            slot.publish(wire);
+        }
         result
     }
 }

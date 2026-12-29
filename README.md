@@ -116,8 +116,8 @@ client leaves session keepalive scheduling to its caller.
 Use `session::Session::websocket` or `session::Session::http` on a Tokio runtime.
 Each owner starts one dedicated transport with fixed credentials (1,024 bytes
 combined). Leave WebSocket reconnects at zero. The session consumes lifecycle
-notifications and discards unrelated events. It provides no handle operations,
-event subscription, claim, automatic recovery or media negotiation.
+notifications and supports scoped handle subscriptions. Claim, automatic
+recovery and media negotiation remain outside the managed session.
 
 1. Keep an `observer()` and share the owner with `Arc`. Concurrent `create().await`
    calls share one allocation and a 10 s default deadline. Save the whole binding,
@@ -133,12 +133,45 @@ event subscription, claim, automatic recovery or media negotiation.
    Concurrent callers share the same cleanup budget (at most 5 s), at most one
    destroy and the local worker join. Cancelling a waiter leaves the worker
    responsible for the result. Owner drop alone requests local shutdown.
-4. Inspect `observer.finished().await`. A lost response can leave a create or
-   destroy in `repair`. Preserve that record and the binding for authoritative
+4. Inspect `observer.finished().await`. A lost response can leave a create,
+   plugin command or destroy in `repair`. Preserve that record and the binding for authoritative
    reconciliation. Evidence lives in memory. A replacement requires a new owner.
    Never replay uncertain cleanup against a reused numeric ID.
 
 The [session tests](tests/session) use isolated peers. Live qualification is pending.
+
+## Generic plugin handles
+
+Run `cargo run --locked --example echotest` for a [standalone example](examples/echotest.rs)
+using the public API and an ephemeral loopback fixture. All package-specific
+interpretation runs in the caller's adapter.
+
+1. After create, call `session.plugin(package)`. Each session supports 16 distinct
+   package slots. Repeated lookups share the same single-use allocation. Keep the
+   owner alive and use a fresh session after detach or loss. Numeric IDs alone
+   cannot identify a handle across sessions.
+2. Call `subscribe()` before `attach(opaque_id, deadline)` for immediate events
+   from the assigned ID. Only one subscription can be taken per slot. It retains
+   one encoded frame up to 1 MiB. Drain it promptly. A gap returns `Lagged` and
+   revokes use. Retire the session on a gap or conflicting ID. Delivery begins
+   when the attach success identifies the sender. A matching early detach
+   invalidates the allocation.
+3. Use `message` for a raw JSON object or `send::<P>` with a `plugin::Plugin`
+   adapter. Select synchronous data or a matching event, optionally with an
+   exact string field. An intermediate ACK cannot satisfy either. Use `admit`
+   for receipt alone. Plugin rejection, numeric Janus errors and transport
+   failures are distinct. Keep envelopes and application results private.
+4. Await each `trickle` ACK in order, including separate completion.
+   `hangup` ends media. `detach` releases a handle. Then explicitly close the session.
+
+Plugin mutations share one nonwaiting slot per session. Concurrent operations
+return `Busy` and a repeat attach after success returns `Duplicate`.
+Use an absolute Tokio deadline within the session liveness window. The transport
+caps requests at 15 seconds. Leave HTTP command capacity for heartbeats.
+Cancellation before handoff revokes the ticket. If attach completion won,
+look up the same package to recover its ID. If the outcome is unknown, further
+plugin mutations are fenced. Close locally and preserve the observer's repair
+for external reconciliation. Never replay the mutation or infer detach from drop.
 
 ## Build and verify
 

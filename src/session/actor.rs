@@ -111,6 +111,14 @@ async fn lifecycle(
     state.send_modify(|s| s.binding = Some(binding));
     let deadline = maintain(link, config, binding, sent, control, state).await?;
     fence(state);
+    // Close has already revoked outstanding plugin commands. An uncertain
+    // mutation must keep its repair and cannot be followed by a destroy.
+    if link.repair().is_some() {
+        return Err(Error::Request(
+            Kind::Destroy,
+            TransportError::Unsent(Failure::Cancelled),
+        ));
+    }
     if let Link::Http(client) = link {
         client
             .wait_for_slot(deadline)

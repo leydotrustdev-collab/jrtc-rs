@@ -316,7 +316,7 @@ impl Sender {
 /// Owner of a supervised WebSocket with transaction correlation enabled.
 pub struct Client {
     socket: ws::Connection,
-    table: Arc<Table>,
+    pub(crate) table: Arc<Table>,
 }
 redacted!(Client);
 

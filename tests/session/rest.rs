@@ -1,6 +1,8 @@
 //! HTTP lifecycle cases.
 
 use super::*;
+#[path = "../plugin/http.rs"]
+mod plugin;
 use jrtc_rs::transport::http;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
