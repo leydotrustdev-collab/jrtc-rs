@@ -18,7 +18,10 @@ use std::sync::{
     Arc, OnceLock,
     atomic::{AtomicBool, Ordering},
 };
-use tokio::{sync::mpsc, time::Instant};
+use tokio::{
+    sync::{Notify, mpsc},
+    time::Instant,
+};
 
 /// Failure categories omit untrusted payloads and credentials.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -116,6 +119,7 @@ pub(crate) struct Slot {
     id: OnceLock<HandleId>,
     pub(crate) retired: AtomicBool,
     lagged: AtomicBool,
+    lag_notice: Notify,
     events: OnceLock<mpsc::Sender<Wire>>,
 }
 impl Slot {
@@ -141,6 +145,9 @@ impl Slot {
         {
             self.lagged.store(true, Ordering::Release);
             self.retired.store(true, Ordering::Release);
+            // An encoding failure queues no frame. Keep a permit for the sole
+            // subscriber even if it is between checking the flags and waiting.
+            self.lag_notice.notify_one();
         }
     }
 }
@@ -314,6 +321,7 @@ impl<'a> Handle<'a> {
         .await
     }
     /// Serialize a typed request and interpret its terminal response outside I/O.
+    /// Duplicate object fields return [Error::Invalid] before dispatch.
     pub async fn send<P: Plugin>(
         &self,
         body: &P::Body,
@@ -324,8 +332,7 @@ impl<'a> Handle<'a> {
         if self.slot.package != P::PACKAGE {
             return Err(Error::Invalid);
         }
-        let wire = Wire::encode(body).map_err(|_| Error::Invalid)?;
-        let body = serde_json::from_slice(wire.as_bytes()).map_err(|_| Error::Invalid)?;
+        let body = Wire::checked_object(body).map_err(|_| Error::Invalid)?;
         let response = self.message(body, jsep, mode, deadline).await?;
         P::decode(&response).ok_or(Error::Plugin)
     }
@@ -393,6 +400,7 @@ impl Subscription<'_> {
             self.handle.check()?;
             tokio::select! {
                 _ = changed => {},
+                _ = self.handle.slot.lag_notice.notified() => return Err(Error::Lagged),
                 _ = view.finished() => return Err(Error::Stale),
                 event = self.events.recv() => return self.decode(event.ok_or(Error::Stale)?),
             }

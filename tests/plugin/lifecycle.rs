@@ -1,5 +1,7 @@
 #[path = "failures.rs"]
 mod failures;
+#[path = "regressions.rs"]
+mod regressions;
 
 use futures_util::{FutureExt, SinkExt, StreamExt};
 use jrtc_rs::{

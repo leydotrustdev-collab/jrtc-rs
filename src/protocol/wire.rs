@@ -11,10 +11,20 @@ pub struct Wire(Vec<u8>);
 redacted!(Wire);
 
 impl Wire {
-    pub(crate) fn encode(value: &impl Serialize) -> Result<Self> {
+    pub(super) fn encode(value: &impl Serialize) -> Result<Self> {
         let mut wire = Self(Vec::new());
         serde_json::to_writer(&mut wire, value).map_err(|_| Error::Limit)?;
         Ok(wire)
+    }
+
+    // Give typed bodies the same duplicate-key and number handling as decoded
+    // requests, including ordinary objects that resemble a number marker.
+    pub(crate) fn checked_object(value: &impl Serialize) -> Result<Object> {
+        let wire = Self::encode(value)?;
+        match parse(wire.as_bytes())? {
+            Value::Object(fields) => Ok(fields),
+            _ => Err(Error::InvalidMessage),
+        }
     }
 
     /// Expose sensitive JSON bytes for transmission.
