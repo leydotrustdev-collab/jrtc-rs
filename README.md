@@ -152,8 +152,9 @@ interpretation runs in the caller's adapter.
    cannot identify a handle across sessions.
 2. Call `subscribe()` before `attach(opaque_id, deadline)` for immediate events
    from the assigned ID. Only one subscription can be taken per slot. It retains
-   one encoded frame up to 1 MiB. Drain it promptly. A gap returns `Lagged` and
-   revokes use. Retire the session on a gap or conflicting ID. Delivery begins
+   one encoded frame up to 1 MiB by default. See [event routing](#event-routing)
+   for queue budgets and loss handling. Retire the session on a critical gap or
+   conflicting ID. Delivery begins
    when the attach success identifies the sender. A matching early detach
    invalidates the allocation.
 3. Use `message` for a raw JSON object or `send::<P>` with a `plugin::Plugin`
@@ -172,6 +173,52 @@ Cancellation before handoff revokes the ticket. If attach completion won,
 look up the same package to recover its ID. If the outcome is unknown, further
 plugin mutations are fenced. Close locally and preserve the observer's repair
 for external reconciliation. Never replay the mutation or infer detach from drop.
+
+## Event routing
+
+For a managed handle on either transport, call
+`handle.subscribe_with(jrtc_rs::events::Limits { items: 16, bytes: 262144 })`
+before attaching. Both limits are inclusive. An invalid budget returns
+`plugin::Error::Invalid` without consuming the subscription. Each of the 16
+single-use slots can hold up to 64 events and 1 MiB of encoded payload.
+This bounds the session's handle queues to 1,024 entries and 16 MiB of
+payload. Metadata, transport buffers, transient decoding and events already
+handed to the application are separate. Bound your own downstream queues.
+
+- `recv().await` yields the decoded response. `recv_event().await` reads the
+  same FIFO and returns a shareable envelope with the binding, sender,
+  sequence, loss policy and encoded length. `response()` decodes on demand.
+  Clones share the encoded payload. Keep the contents private. A cancelled
+  wait consumes nothing. Dropping the subscriber ends delivery and releases
+  queued data. A second subscription is rejected.
+- The reader checks generation, session, handle and applicable package.
+  A matching transaction is resolved before queue admission. Managed handle
+  notifications bypass the redundant session FIFO. Session expiry still
+  goes to the supervisor. No subscriber callback runs on the receive path.
+- Only a plain, uncorrelated `slowlink` sample is diagnostic. Its fields are
+  `janus`, `session_id`, `sender`, `uplink`, `lost`, optional `mid` and optional
+  string `media`. On exhaustion, the incoming sample is dropped and counted.
+  The sequence includes these gaps. Extensions, correlated messages,
+  negotiation, plugin data and lifecycle changes are critical.
+- Losing a critical notification to either limit or failed re-encoding
+  clears the backlog, wakes a pending receive and permanently returns
+  `Lagged` for this allocation. Other handles and heartbeats can progress.
+  Preserve any transaction outcome, close the session and reconcile
+  before using a fresh owner. No replay or automatic recovery occurs.
+  An admitted remote detach retires the handle immediately. Its FIFO prefix
+  and final detach can drain in order while the session remains current.
+  Local release, unknown outcome or session loss revokes unread data.
+- `subscription.snapshot()` and `handle.event_stats()` expose current and
+  peak entries and bytes, admissions, deliveries, diagnostic drops, critical
+  gaps and invalidated backlog. They contain no payload or identifier.
+
+Run `cargo test --locked --test events` and
+`cargo test --locked --test session lifecycle::rest::routing::` for isolated
+fixtures. For three fresh-process memory trials, run
+`pwsh -NoProfile -File tests/events/measure-storm.ps1` from this directory.
+The script observes the test process including its synthetic peer. Its
+64 MiB peak and 16 MiB growth checks are regression bounds for this workload,
+separate from live interoperability or production capacity qualification.
 
 ## Build and verify
 

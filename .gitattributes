@@ -17,3 +17,5 @@
 /docs/implementation/tracking/reports/JR-05.md text eol=lf
 /docs/implementation/tracking/reports/JR-06.md text eol=lf
 /examples/**/*.rs text eol=lf
+/tests/events/*.ps1 text eol=lf
+/docs/implementation/tracking/reports/JR-07.md text eol=lf

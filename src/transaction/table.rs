@@ -7,7 +7,8 @@ use super::{
     unsent,
 };
 use crate::{
-    plugin::Registry,
+    events::Prepared,
+    plugin::{Registry, Slot},
     protocol::{self, HandleId, Reply, Response, SessionId, Transaction},
     transport::{Failure, TransportError, ws},
 };
@@ -37,6 +38,7 @@ pub(super) struct Entry {
 struct Notifications {
     replies: Vec<oneshot::Sender<()>>,
     plugins: Option<Arc<Registry>>,
+    event: Option<(Arc<Slot>, Prepared)>,
 }
 
 impl Notifications {
@@ -152,6 +154,10 @@ impl Book {
     }
 
     fn close(&mut self, reason: Failure, ready: &mut Notifications) {
+        if let Some(registry) = self.plugins.upgrade() {
+            registry.closing.store(true, Ordering::Release);
+            ready.plugins = Some(registry);
+        }
         let ids: Vec<_> = self.entries.keys().cloned().collect();
         for id in ids {
             self.fail(&id, reason, ready);
@@ -239,15 +245,25 @@ impl Table {
     // Commit the whole batch first, including on early returns from change.
     fn update<T>(&self, change: impl FnOnce(&mut Book, &mut Notifications) -> T) -> T {
         let mut ready = Notifications::default();
-        let result = {
+        let (result, wake) = {
             let mut book = self.lock();
-            change(&mut book, &mut ready)
+            let result = change(&mut book, &mut ready);
+            // Release any transaction charge and commit its outcome first.
+            // Fence a gap before another writer grant or a re-entrant wake.
+            let wake = ready
+                .event
+                .take()
+                .and_then(|(slot, event)| slot.publish(event));
+            (result, wake)
         };
         for reply in ready.replies {
             let _ = reply.send(());
         }
         if let Some(registry) = ready.plugins {
-            registry.changed.notify_waiters();
+            registry.signal();
+        }
+        if let Some(sink) = wake {
+            sink.changed.notify_one();
         }
         result
     }
@@ -272,13 +288,7 @@ impl Table {
     }
 
     pub(crate) fn disconnect(&self) {
-        self.update(|b, ready| {
-            if let Some(registry) = b.plugins.upgrade() {
-                registry.closing.store(true, Ordering::Release);
-                ready.plugins = Some(registry);
-            }
-            b.close(Failure::Disconnected, ready);
-        });
+        self.update(|b, ready| b.close(Failure::Disconnected, ready));
     }
 
     pub(crate) fn retire(&self, session: SessionId) {
@@ -415,9 +425,12 @@ impl Table {
                 | Reply::Error(_)
                 | Reply::ServerInfo(_)
         );
-        // Capture only a known sender on this managed session. Encode outside
-        // the book lock and wake the subscriber after transaction resolution.
-        let event = if notify && let Some(sender) = response.sender() {
+        // Stage only handle notifications. Session expiry must always reach
+        // the supervisor, even if the peer included a sender on a timeout.
+        let event = if notify
+            && !matches!(response.reply(), Reply::Timeout | Reply::Keepalive)
+            && let Some(sender) = response.sender()
+        {
             let book = self.lock();
             let target = book
                 .managed
@@ -433,8 +446,8 @@ impl Table {
                 .and_then(|registry| registry.find(sender));
             drop(book);
             target.map(|slot| {
-                let wire = slot.receive(&response);
-                (slot, wire)
+                let prepared = slot.prepare(&response);
+                (slot, prepared)
             })
         } else {
             None
@@ -448,6 +461,12 @@ impl Table {
                 result.notify = false;
                 return;
             }
+            if let Some((slot, prepared)) = event {
+                // The dedicated session has no other handle consumer. Avoid
+                // charging the transport FIFO for a redundant second copy.
+                result.notify = false;
+                ready.event = prepared.map(|item| (slot, item));
+            }
             if matches!(response.reply(), Reply::Detached)
                 && let Some(sender) = response.sender()
                 && let Some((g, session)) = b.managed.as_ref().and_then(|m| m.binding)
@@ -458,7 +477,11 @@ impl Table {
                 && let Some(registry) = b.plugins.upgrade()
             {
                 if let Some(slot) = registry.find(sender) {
-                    slot.retired.store(true, Ordering::Release);
+                    // A subscribed slot retires atomically with FIFO admission.
+                    if ready.event.is_none() {
+                        slot.retire();
+                        ready.plugins = Some(registry);
+                    }
                 } else if b.entries.values().any(|e| e.scope.kind == Kind::Attach) {
                     registry.withdrawn(sender);
                     ready.plugins = Some(registry);
@@ -543,7 +566,7 @@ impl Table {
                                 if let Some(slot) =
                                     entry.scope.handle.and_then(|id| registry.find(id))
                                 {
-                                    slot.retired.store(true, Ordering::Release);
+                                    slot.retire();
                                     ready.plugins = Some(registry);
                                 }
                             }
@@ -579,11 +602,6 @@ impl Table {
                 }
             }
         });
-        if result.notify
-            && let Some((slot, Some(wire))) = event
-        {
-            slot.publish(wire);
-        }
         result
     }
 }

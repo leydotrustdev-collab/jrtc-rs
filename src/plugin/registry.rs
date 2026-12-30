@@ -25,6 +25,19 @@ pub(crate) struct Registry {
 }
 
 impl Registry {
+    // A blocked consumer may never poll again. Release the session's queues
+    // on a terminal fence, then wake waiters without holding any locks.
+    pub(crate) fn signal(&self) {
+        if self.closing.load(Ordering::Acquire) || self.uncertain.load(Ordering::Acquire) {
+            for slot in &self.slots().all {
+                if let Some(events) = slot.events.get() {
+                    events.close();
+                }
+            }
+        }
+        self.changed.notify_waiters();
+    }
+
     fn slots(&self) -> MutexGuard<'_, Slots> {
         self.slots.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -75,7 +88,7 @@ impl Registry {
             return;
         };
         if slots.withdrawn.contains(&id) {
-            slot.retired.store(true, Ordering::Release);
+            slot.retire();
         }
         if slots.all.iter().any(|s| s.id.get() == Some(&id)) || slot.id.set(id).is_err() {
             // Wire events cannot distinguish two uses of the same numeric ID.

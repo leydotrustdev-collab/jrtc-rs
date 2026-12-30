@@ -26,6 +26,7 @@ macro_rules! redacted {
 }
 
 pub mod auth;
+pub mod events;
 pub mod plugin;
 pub mod protocol;
 pub mod session;

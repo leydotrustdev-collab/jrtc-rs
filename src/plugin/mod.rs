@@ -8,6 +8,7 @@
 
 mod registry;
 use crate::{
+    events::{Envelope, Limits, Prepared, Sink, Snapshot},
     protocol::{HandleId, Jsep, Object, Operation, Reply, Response, Trickle, Wire},
     session::{Binding, Session},
     transaction::{self, Completion, Outcome, Pending, Table},
@@ -18,10 +19,7 @@ use std::sync::{
     Arc, OnceLock,
     atomic::{AtomicBool, Ordering},
 };
-use tokio::{
-    sync::{Notify, mpsc},
-    time::Instant,
-};
+use tokio::time::Instant;
 
 /// Failure categories omit untrusted payloads and credentials.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,7 +107,7 @@ impl Port {
     pub(crate) fn stop(&self) {
         self.registry.closing.store(true, Ordering::Release);
         self.table.cancel_plugins();
-        self.registry.changed.notify_waiters();
+        self.registry.signal();
     }
 }
 
@@ -118,37 +116,29 @@ pub(crate) struct Slot {
     package: String,
     id: OnceLock<HandleId>,
     pub(crate) retired: AtomicBool,
-    lagged: AtomicBool,
-    lag_notice: Notify,
-    events: OnceLock<mpsc::Sender<Wire>>,
+    events: OnceLock<Arc<Sink>>,
 }
 impl Slot {
-    pub(crate) fn receive(
-        &self,
-        response: &Response,
-    ) -> Option<Result<Wire, crate::protocol::Error>> {
-        if self.events.get().is_none()
-            || self.retired.load(Ordering::Acquire)
+    pub(crate) fn retire(&self) {
+        // Preserve an already queued remote detach and its FIFO prefix.
+        if !self.retired.swap(true, Ordering::AcqRel)
+            && let Some(events) = self.events.get()
+        {
+            events.close();
+        }
+    }
+
+    pub(crate) fn prepare(&self, response: &Response) -> Option<Prepared> {
+        if self.retired.load(Ordering::Acquire)
             || matches!(response.reply(), Reply::Event { plugin, .. } if plugin.plugin != self.package)
         {
             return None;
         }
-        Some(response.encode())
+        self.events.get()?.prepare(response)
     }
-    pub(crate) fn publish(&self, wire: Result<Wire, crate::protocol::Error>) {
-        if let Some(tx) = self.events.get()
-            && !tx.is_closed()
-            && !matches!(
-                wire.map(|w| tx.try_send(w)),
-                Ok(Ok(()) | Err(mpsc::error::TrySendError::Closed(_)))
-            )
-        {
-            self.lagged.store(true, Ordering::Release);
-            self.retired.store(true, Ordering::Release);
-            // An encoding failure queues no frame. Keep a permit for the sole
-            // subscriber even if it is between checking the flags and waiting.
-            self.lag_notice.notify_one();
-        }
+    pub(crate) fn publish(&self, event: Prepared) -> Option<Arc<Sink>> {
+        let sink = self.events.get()?;
+        sink.push(event, &self.retired).then(|| sink.clone())
     }
 }
 
@@ -158,11 +148,11 @@ pub struct Handle<'a> {
     binding: Binding,
     slot: Arc<Slot>,
 }
-/// One consumer, with capacity for one frame of at most one MiB.
-/// A missed frame retires the slot and reports [Error::Lagged].
+/// One bounded consumer. Critical loss retires the slot with [Error::Lagged].
+/// Dropping the subscription releases its backlog and ends local delivery.
 pub struct Subscription<'a> {
     handle: Handle<'a>,
-    events: mpsc::Receiver<Wire>,
+    events: Arc<Sink>,
 }
 redacted!(Handle<'_>, Subscription<'_>);
 
@@ -186,16 +176,27 @@ impl<'a> Handle<'a> {
         self.binding
     }
     fn check(&self) -> Result<(), Error> {
-        let registry = &self.owner.plugins.registry;
-        if self.slot.lagged.load(Ordering::Acquire) {
-            return Err(Error::Lagged);
+        if self.slot.retired.load(Ordering::Acquire) {
+            return Err(
+                if self
+                    .event_stats()
+                    .is_some_and(|s| s.critical_overflows != 0)
+                {
+                    Error::Lagged
+                } else {
+                    Error::Stale
+                },
+            );
         }
+        self.check_owner()
+    }
+    fn check_owner(&self) -> Result<(), Error> {
+        let registry = &self.owner.plugins.registry;
         if registry.uncertain.load(Ordering::Acquire) {
             return Err(Error::Uncertain);
         }
         if !self.owner.observer().is_current(self.binding)
             || registry.closing.load(Ordering::Acquire)
-            || self.slot.retired.load(Ordering::Acquire)
         {
             return Err(Error::Stale);
         }
@@ -213,11 +214,22 @@ impl<'a> Handle<'a> {
     pub fn is_current(&self) -> bool {
         self.id().is_ok()
     }
-    /// Reserve the slot's single subscription, including before attach.
+    /// Queue counters, including after the subscription ends.
+    pub fn event_stats(&self) -> Option<Snapshot> {
+        self.slot.events.get().map(|q| q.snapshot())
+    }
+    /// Reserve the slot's single subscription with a one-frame limit.
     pub fn subscribe(&self) -> Result<Subscription<'a>, Error> {
+        self.subscribe_with(Limits::default())
+    }
+    /// Set item and byte budgets. Subscribe before attach for immediate events.
+    pub fn subscribe_with(&self, limits: Limits) -> Result<Subscription<'a>, Error> {
         self.check()?;
-        let (tx, events) = mpsc::channel(1);
-        self.slot.events.set(tx).map_err(|_| Error::Duplicate)?;
+        let events = Arc::new(Sink::new(self.binding, limits)?);
+        self.slot
+            .events
+            .set(events.clone())
+            .map_err(|_| Error::Duplicate)?;
         Ok(Subscription {
             handle: Handle {
                 owner: self.owner,
@@ -378,31 +390,50 @@ impl<'a> Handle<'a> {
     }
 }
 
+impl Drop for Subscription<'_> {
+    fn drop(&mut self) {
+        self.events.close();
+    }
+}
+
 impl Subscription<'_> {
-    fn decode(&self, wire: Wire) -> Result<Response, Error> {
-        let response = Response::decode(wire.as_bytes()).map_err(|_| Error::Invalid)?;
-        if !matches!(response.reply(), Reply::Detached) {
-            self.handle.check()?;
-        }
-        Ok(response)
+    /// Inspect counters and high-water marks without consuming an event.
+    pub fn snapshot(&self) -> Snapshot {
+        self.events.snapshot()
     }
 
-    /// Receive a scoped event. Stop on loss, expiry, detach or overflow.
+    /// Receive the next response from the same FIFO as [Self::recv_event].
     pub async fn recv(&mut self) -> Result<Response, Error> {
+        self.recv_event()
+            .await?
+            .response()
+            .map_err(|_| Error::Invalid)
+    }
+
+    /// Receive an ordered, shareable notification. Remote detach ends the FIFO.
+    /// A critical gap invalidates the backlog and requires session retirement.
+    pub async fn recv_event(&mut self) -> Result<Envelope, Error> {
         let view = self.handle.owner.observer();
         loop {
             let changed = self.handle.owner.plugins.registry.changed.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
-            if let Ok(wire) = self.events.try_recv() {
-                return self.decode(wire);
+            if let Err(err) = self.handle.check_owner() {
+                self.events.close();
+                return Err(if self.snapshot().critical_overflows != 0 {
+                    Error::Lagged
+                } else {
+                    err
+                });
             }
-            self.handle.check()?;
+            if let Some(event) = self.events.pop(&self.handle.slot.retired)? {
+                return Ok(event);
+            }
+            // notify_one retains a permit across the check-to-wait gap.
             tokio::select! {
                 _ = changed => {},
-                _ = self.handle.slot.lag_notice.notified() => return Err(Error::Lagged),
-                _ = view.finished() => return Err(Error::Stale),
-                event = self.events.recv() => return self.decode(event.ok_or(Error::Stale)?),
+                _ = self.events.changed.notified() => {},
+                _ = view.finished() => {},
             }
         }
     }

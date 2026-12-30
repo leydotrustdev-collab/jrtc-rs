@@ -3,6 +3,8 @@
 use super::*;
 #[path = "../plugin/http.rs"]
 mod plugin;
+#[path = "../events/rest.rs"]
+mod routing;
 use jrtc_rs::transport::http;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 

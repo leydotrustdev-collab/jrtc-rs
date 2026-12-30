@@ -298,10 +298,13 @@ impl Actor {
                 }
                 _ => false,
             };
-            let wire = response.encode().map_err(Error::Protocol)?;
+            // Correlate before applying the transport queue's encoding limit.
+            // A managed handle has its own explicit delivery and gap policy.
+            let wire = response.encode();
             let delivery = self.table.poll(GENERATION, session, response);
             let ended = poll_ended || delivery.matched_missing(session);
             if delivery.notify || ended {
+                let wire = wire.map_err(Error::Protocol)?;
                 let budget = self
                     .space
                     .clone()
